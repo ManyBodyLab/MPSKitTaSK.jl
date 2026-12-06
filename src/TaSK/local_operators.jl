@@ -69,9 +69,10 @@ _nsites(O::LocalMPO) = length(O)
 "Excitation sector carried by the auxiliary (rightmost) leg of a local MPO."
 function _excitation_sector(Ws::AbstractVector{<:MPSKit.MPOTensor})
     V = space(last(Ws), 4)'
-    (length(sectors(V)) == 1 && dim(V, only(sectors(V))) == 1) ||
+    secs = collect(sectors(V))
+    (length(secs) == 1 && dim(V, only(secs)) == 1) ||
         throw(ArgumentError("the auxiliary leg of a local operator must carry a single sector with multiplicity 1, got $V"))
-    return only(sectors(V))
+    return only(secs)
 end
 _excitation_sector(O::Union{AbstractTensorMap, LocalMPO}) = _excitation_sector(local_mpo(O))
 
@@ -98,15 +99,14 @@ function _local_op_projection(Ws::AbstractVector, gs, s::Int, left_gs = gs)
     Rs[N + 1] = permute(MPSKit.r_RR(gs, last(sites)) ⊗ id(storagetype(Ws[N]), Vu), ((1, 2), (4, 3)))
     for i in N:-1:2
         A, W, Abar, R = As[i], Ws[i], left_gs.AR[sites[i]], Rs[i + 1]
-        @tensor Rnew[-1 -2; -3 -4] := A[-1 1; 2] * W[-2 3; 1 4] * conj(Abar[-4 3; 5]) * R[2 4; -3 5]
-        Rs[i] = Rnew
+        Rs[i] = MPSKit.transfer_right(R, W, A, Abar)
     end
 
     Φs = Vector{Any}(undef, N)
     GL = _left_unit_env(gs, s, Ws[1])
     for i in 1:N
         A, W, R = As[i], Ws[i], Rs[i + 1]
-        @tensor Φ[-1 -2; -3 -4] := GL[-1 1; 2] * A[2 3; 4] * W[1 -2; 3 5] * R[4 5; -3 -4]
+        @plansor Φ[-1 -2; -3 -4] := GL[-1 1; 2] * A[2 3; 4] * W[1 -2; 3 5] * R[4 5; -3 -4]
         Φs[i] = Φ
         i < N && (GL = GL * MPSKit.TransferMatrix(A, W, left_gs.AL[sites[i]]))
     end

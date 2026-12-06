@@ -42,4 +42,13 @@ include("setup_models.jl")
         @test size(tdvp.S_kw) == size(S_task)
         @test maximum(abs.(tdvp.S_kw .- S_task)) < 1.0e-3 * maximum(S_task)
     end
+
+    @testset "custom environment algorithm" begin
+        alg_env = MPSKit.Defaults.alg_environments(; dynamic_tols = false)
+        ts = [0.0, 0.5, 1.0]
+        @test tdvp_correlator(H, qp, ts; envs, alg_environments = alg_env) ≈ tdvp_correlator(H, qp, ts; envs) atol = 1.0e-6
+        qp1, = MPSKit.timestep(qp, H, 0.0, 0.05, TDVP(); gs_envs = envs, alg_environments = alg_env)
+        qp2, = MPSKit.timestep(qp, H, 0.0, 0.05, TDVP(); gs_envs = envs)
+        @test norm(qp1 - qp2) < 1.0e-6
+    end
 end

@@ -97,3 +97,98 @@ end
     end
     @test norm(scale(qp, b0) - ref) < 1.0e-10
 end
+
+@testset "local operators with fermionic sectors" begin
+    L = 4
+    H2 = hubbard_model(ComplexF64, Trivial, Trivial, FiniteChain(2); t = 1.0, U = 1.0, mu = 0.0)
+    P = physicalspace(H2, 1)
+    @test sectortype(P) === FermionParity
+    hop = convert(TensorMap, H2)
+    n_op = id(P)
+    # full-rank bond dimensions: the one-site tangent space is then the full (parity-even) Hilbert space,
+    # so the projection of O|gs⟩ is exact and b0² = ⟨O†O⟩ - |⟨O⟩|²
+    gs = FiniteMPS(rand, ComplexF64, L, P, Vect[FermionParity](0 => 8, 1 => 8))
+    normalize!(gs)
+    @testset "$(numin(op))-site operator at site $s" for (op, ops) in ((hop, (1, 2, 3)), (hop ⊗ n_op, (1, 2)), (n_op ⊗ hop, (1, 2))), s in ops
+        sites = Tuple(s:(s + numin(op) - 1))
+        qp, b0, ev = project_tangent(op, s, gs)
+        ev_ref = expectation_value(gs, sites => op)
+        @test ev ≈ ev_ref atol = 1.0e-10
+        @test b0^2 ≈ real(expectation_value(gs, sites => op' * op)) - abs2(ev_ref) atol = 1.0e-10
+        @test norm(qp) ≈ 1 atol = 1.0e-10
+    end
+end
+
+@testset "charged fermionic operators" begin
+    # spinless fermions: the odd-parity operators c⁺, c carry a fermionic auxiliary leg, so the projection
+    # has to braid it correctly past the physical legs. For a full-rank state the projection is exact:
+    # b0²(c⁺ₛ) = ⟨c c⁺⟩ = 1 - ⟨nₛ⟩ and b0²(cₛ) = ⟨nₛ⟩.
+    L = 4
+    n_op = c_number(ComplexF64)
+    P = space(n_op, 1)
+    gs = FiniteMPS(rand, ComplexF64, L, P, Vect[fℤ₂](0 => 8, 1 => 8))
+    normalize!(gs)
+    ncd(s) = real(expectation_value(gs, s => n_op))
+    Wp = insertleftunit(c_plus(ComplexF64), 1)
+    Wm = insertleftunit(c_min(ComplexF64), 1)
+    Wn = insertleftunit(insertrightunit(n_op, 2), 1)
+
+    @testset "single-site c⁺, c at site $s" for s in 1:L
+        qp_p, b_p, ev_p = project_tangent(LocalMPO([Wp]), s, gs)
+        qp_m, b_m, ev_m = project_tangent(LocalMPO([Wm]), s, gs)
+        @test b_p^2 ≈ 1 - ncd(s) atol = 1.0e-10
+        @test b_m^2 ≈ ncd(s) atol = 1.0e-10
+        @test b_p^2 + b_m^2 ≈ 1 atol = 1.0e-10     # canonical anticommutation relation
+        @test abs(ev_p) < 1.0e-12 && abs(ev_m) < 1.0e-12
+        @test norm(qp_p) ≈ 1 atol = 1.0e-10
+        @test norm(qp_m) ≈ 1 atol = 1.0e-10
+    end
+
+    @testset "two-site nₛ c⁺ₛ₊₁ at site $s" for s in 1:(L - 1)
+        _, b0, ev = project_tangent(LocalMPO([Wn, Wp]), s, gs)
+        nn = real(expectation_value(gs, (s, s + 1) => n_op ⊗ n_op))
+        @test b0^2 ≈ ncd(s) - nn atol = 1.0e-10
+        @test abs(ev) < 1.0e-12
+    end
+end
+
+@testset "momentum projection of fermionic operators" begin
+    L = 4
+    H2 = hubbard_model(ComplexF64, Trivial, Trivial, FiniteChain(2); t = 1.0, U = 1.0, mu = 0.0)
+    P = physicalspace(H2, 1)
+    hop = convert(TensorMap, H2)
+    gs = FiniteMPS(rand, ComplexF64, L, P, Vect[FermionParity](0 => 8, 1 => 8))
+    normalize!(gs)
+    k = 2π / L
+    qp, b0, ev = project_tangent(hop, gs, k)
+    amps = [cis(k * j) / sqrt(L - 1) for j in 1:(L - 1)]
+    ref = nothing
+    for s in 1:(L - 1)
+        qp_s, b0_s, = project_tangent(hop, s, gs)
+        term = scale(qp_s, amps[s] * b0_s)
+        ref = isnothing(ref) ? term : add(ref, term)
+    end
+    @test norm(scale(qp, b0) - ref) < 1.0e-10
+end
+
+@testset "multi-site fermionic operators with an odd bond" begin
+    # c⁺c⁻, c⁺c⁺, … decompose into local MPOs whose bond carries odd fermion parity
+    L = 4
+    n_op = c_number(ComplexF64)
+    P = space(n_op, 1)
+    gs = FiniteMPS(rand, ComplexF64, L, P, Vect[fℤ₂](0 => 8, 1 => 8))
+    normalize!(gs)
+    ops = (
+        "c⁺c⁻" => c_plusmin(ComplexF64), "c⁻c⁺" => c_minplus(ComplexF64),
+        "c⁺c⁺" => c_plusplus(ComplexF64), "c⁻c⁻" => c_minmin(ComplexF64),
+        "c⁺c⁻n" => c_plusmin(ComplexF64) ⊗ n_op, "nc⁺c⁺" => n_op ⊗ c_plusplus(ComplexF64),
+        "c⁺c⁻1" => c_plusmin(ComplexF64) ⊗ id(P),
+    )
+    @testset "$name" for (name, op) in ops, s in 1:(L - numin(op) + 1)
+        sites = Tuple(s:(s + numin(op) - 1))
+        _, b0, ev = project_tangent(op, s, gs)
+        ev_ref = expectation_value(gs, sites => op)
+        @test ev ≈ ev_ref atol = 1.0e-10
+        @test b0^2 ≈ real(expectation_value(gs, sites => op' * op)) - abs2(ev_ref) atol = 1.0e-10
+    end
+end

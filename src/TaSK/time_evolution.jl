@@ -63,16 +63,17 @@ function MPSKit.timestep(
         phi::MPSKit.QP, H, t::Number, dt::Number, alg::MPSKit.TDVP, envs = nothing;
         gs_envs = nothing,
         lenvs = !isnothing(envs) ? envs : (!isnothing(gs_envs) ? gs_envs : MPSKit.environments(phi.left_gs, H, phi.left_gs)),
-        renvs = !MPSKit.istopological(phi) ? lenvs : MPSKit.environments(phi.right_gs, H, phi.right_gs)
+        renvs = !MPSKit.istopological(phi) ? lenvs : MPSKit.environments(phi.right_gs, H, phi.right_gs),
+        alg_environments = MPSKit.Defaults.alg_environments()
     )
     E = MPSKit.effective_excitation_renormalization_energy(H, phi, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    phi_next, _ = KrylovKit.exponentiate(x -> H_eff(x, MPSKit.Defaults.alg_environments(); backend = alg.backend), -im * dt, phi, alg.integrator)
+    phi_next, _ = KrylovKit.exponentiate(x -> H_eff(x, alg_environments; backend = alg.backend), -im * dt, phi, alg.integrator)
     return phi_next, lenvs
 end
 
 """
-    tdvp_correlator(H, qp::MPSKit.QP, times; alg = TDVP(), envs = nothing) -> Vector
+    tdvp_correlator(H, qp::MPSKit.QP, times; alg = TDVP(), envs = nothing, alg_environments = MPSKit.Defaults.alg_environments()) -> Vector
 
 Real-time correlator `C(t) = ⟨qp| exp(-i H t) |qp⟩` at the increasing `times`, obtained by evolving
 `qp` with the TDVP integrator within the quasiparticle tangent space. This is the time-domain reference
@@ -84,11 +85,12 @@ function tdvp_correlator(
         gs_envs = nothing,
         envs = gs_envs,
         lenvs = isnothing(envs) ? MPSKit.environments(qp.left_gs, H, qp.left_gs) : envs,
-        renvs = !MPSKit.istopological(qp) ? lenvs : MPSKit.environments(qp.right_gs, H, qp.right_gs)
+        renvs = !MPSKit.istopological(qp) ? lenvs : MPSKit.environments(qp.right_gs, H, qp.right_gs),
+        alg_environments = MPSKit.Defaults.alg_environments()
     )
     E = MPSKit.effective_excitation_renormalization_energy(H, qp, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    f = x -> H_eff(x, MPSKit.Defaults.alg_environments(); backend = alg.backend)
+    f = x -> H_eff(x, alg_environments; backend = alg.backend)
 
     C = Vector{complex(scalartype(qp))}(undef, length(times))
     ϕ = copy(qp)

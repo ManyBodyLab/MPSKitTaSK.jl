@@ -124,7 +124,7 @@ function _cfe_broadening_impl(energies::AbstractVector{<:Real}, weights::Abstrac
 
     p = TR.(weights) ./ m0
     N_poles = length(energies)
-    K_max = min(N_poles, 50)
+    K_max = N_poles
     alphas = zeros(TR, K_max)
     betas = zeros(TR, K_max - 1)
 

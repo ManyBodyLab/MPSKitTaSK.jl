@@ -7,9 +7,9 @@
 Project a 3-leg tensor `ϕ` (V_left ⊗ V_phys ← V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
 function _set_qp_from_3leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor)
-    @tensor X_2leg[-1; -2] := conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2]
+    @plansor X_2leg[-1; -2] := conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2]
     u = ones(scalartype(qp.Xs[i]), space(qp.Xs[i], 2)')
-    @tensor qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
+    @plansor qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
     return qp
 end
 
@@ -19,7 +19,7 @@ end
 Project a 4-leg tensor `ϕ` (V_left ⊗ V_phys ← V_util ⊗ V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
 function _set_qp_from_4leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::AbstractTensorMap)
-    @tensor qp.Xs[i][-1; -2 -3] = conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2 -3]
+    @plansor qp.Xs[i][-1; -2 -3] = conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2 -3]
     return qp
 end
 
@@ -77,7 +77,7 @@ function project_tangent!(
             end
             ϕ_locs[ℓ] = add!!(ϕ_locs[ℓ], Φ, amps[s])
             if ℓ == e
-                @tensor J[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * Φ[1 2; -2 -3]
+                @plansor J[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * Φ[1 2; -2 -3]
                 Js[ℓ] = isnothing(Js[ℓ]) ? scale!!(J, amps[s]) : add!!(Js[ℓ], J, amps[s])
             end
         end
@@ -88,9 +88,9 @@ function project_tangent!(
         ϕ_tot = copy(ϕ_locs[ℓ])
         Z_next = Js[ℓ]
         if !isnothing(Z)
-            @tensor ϕ_prop[-1 -2; -3 -4] := Z[-1; -3 1] * gs.AR[ℓ][1 -2; -4]
+            @plansor ϕ_prop[-1 -2; -3 -4] := Z[-1; -3 1] * gs.AR[ℓ][1 -2; -4]
             ϕ_tot = add!!(ϕ_tot, ϕ_prop)
-            @tensor Z_prop[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * ϕ_prop[1 2; -2 -3]
+            @plansor Z_prop[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * ϕ_prop[1 2; -2 -3]
             Z_next = isnothing(Z_next) ? Z_prop : add!!(Z_next, Z_prop)
         end
         _set_qp_from_4leg!(qp, ℓ, ϕ_tot)
