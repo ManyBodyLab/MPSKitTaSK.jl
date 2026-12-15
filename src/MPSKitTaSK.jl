@@ -24,6 +24,7 @@ export tangent_variance_2site
 export LocalMPO, local_mpo, spin_vector_operator, spin_exchange_operator
 export plot_spectral_function
 
+include("TaSK/compat.jl")
 include("TaSK/algorithm.jl")
 include("TaSK/local_operators.jl")
 include("TaSK/projection.jl")

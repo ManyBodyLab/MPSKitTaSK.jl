@@ -7,9 +7,11 @@
 Project a 3-leg tensor `ϕ` (V_left ⊗ V_phys ← V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
 function _set_qp_from_3leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor)
-    @plansor X_2leg[-1; -2] := conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2]
-    u = ones(scalartype(qp.Xs[i]), space(qp.Xs[i], 2)')
-    @plansor qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
+    dim(space(qp.Xs[i])) == 0 && return qp
+    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
+    @plansor backend = backend X_2leg[-1; -2] := conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2]
+    u = ones(TensorKit.storagetype(qp.Xs[i]), space(qp.Xs[i], 2)')
+    @plansor backend = backend qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
     return qp
 end
 
@@ -19,12 +21,23 @@ end
 Project a 4-leg tensor `ϕ` (V_left ⊗ V_phys ← V_util ⊗ V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
 function _set_qp_from_4leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::AbstractTensorMap)
-    @plansor qp.Xs[i][-1; -2 -3] = conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2 -3]
+    dim(space(qp.Xs[i])) == 0 && return qp
+    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
+    @plansor backend = backend qp.Xs[i][-1; -2 -3] = conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2 -3]
     return qp
 end
 
+# Concrete function barriers so `@plansor` never specializes on `Any` / `Union` accumulators.
+function _contract_left_env(AL::AbstractTensorMap, Φ::AbstractTensorMap, backend)
+    return @plansor backend = backend J[-1; -2 -3] := conj(AL[1 2; -1]) * Φ[1 2; -2 -3]
+end
+function _propagate_right(Z::AbstractTensorMap, AR::AbstractTensorMap, backend)
+    return @plansor backend = backend ϕ_prop[-1 -2; -3 -4] := Z[-1; -3 1] * AR[1 -2; -4]
+end
+
 # zero tensors `ϕ[l p; u r]` and `J[l; u r]` matching the parametrization of `qp.Xs[pos]`
-_zero_util_tensor(qp, gs, pos, TC) = zeros(TC, codomain(gs.AC[pos]) ← domain(qp.Xs[pos]))
+_zero_util_tensor(qp, gs, pos, TC) =
+    zeros(TensorKit.similarstoragetype(gs.AC[pos], TC), codomain(gs.AC[pos]) ← domain(qp.Xs[pos]))
 
 # excitation sector of the first operator in `ops`
 function _ops_sector(ops)
@@ -56,6 +69,7 @@ function project_tangent!(
     length(amps) == n_ops || throw(DimensionMismatch("Expected $n_ops amplitudes, got $(length(amps))"))
 
     istriv = MPSKit.istrivial(qp)
+    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
     ϕ_locs = [_zero_util_tensor(qp, gs, ℓ, TC) for ℓ in 1:L]
     Js = Vector{Any}(nothing, L)
     expval = zero(TC)
@@ -77,7 +91,7 @@ function project_tangent!(
             end
             ϕ_locs[ℓ] = add!!(ϕ_locs[ℓ], Φ, amps[s])
             if ℓ == e
-                @plansor J[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * Φ[1 2; -2 -3]
+                J = _contract_left_env(qp.left_gs.AL[ℓ], Φ, backend)
                 Js[ℓ] = isnothing(Js[ℓ]) ? scale!!(J, amps[s]) : add!!(Js[ℓ], J, amps[s])
             end
         end
@@ -88,9 +102,9 @@ function project_tangent!(
         ϕ_tot = copy(ϕ_locs[ℓ])
         Z_next = Js[ℓ]
         if !isnothing(Z)
-            @plansor ϕ_prop[-1 -2; -3 -4] := Z[-1; -3 1] * gs.AR[ℓ][1 -2; -4]
+            ϕ_prop = _propagate_right(Z, gs.AR[ℓ], backend)
             ϕ_tot = add!!(ϕ_tot, ϕ_prop)
-            @plansor Z_prop[-1; -2 -3] := conj(qp.left_gs.AL[ℓ][1 2; -1]) * ϕ_prop[1 2; -2 -3]
+            Z_prop = _contract_left_env(qp.left_gs.AL[ℓ], ϕ_prop, backend)
             Z_next = isnothing(Z_next) ? Z_prop : add!!(Z_next, Z_prop)
         end
         _set_qp_from_4leg!(qp, ℓ, ϕ_tot)
@@ -117,7 +131,7 @@ function project_tangent(
     amps_c = isnothing(amplitudes) ? ones(TC, length(ops)) : (amplitudes isa Vector{TC} ? amplitudes : collect(TC, amplitudes))
     qp = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = isnothing(sector) ? _ops_sector(ops) : sector)
     _, expval = project_tangent!(qp, ops, gs; amplitudes = amps_c)
-    b0 = TR(norm(qp))
+    b0 = TR(_qp_norm(qp))
     if b0 > 0
         rmul!(qp, inv(b0))
     end
@@ -268,7 +282,7 @@ function project_tangent(
         _set_qp_from_3leg!(qp, ℓ, ϕ)
     end
     expval = MPSKit.istrivial(qp) ? TC(MPSKit.expectation_value(gs, O, mpo_envs)) : zero(TC)
-    b0 = TR(norm(qp))
+    b0 = TR(_qp_norm(qp))
     if b0 > 0
         rmul!(qp, inv(b0))
     end

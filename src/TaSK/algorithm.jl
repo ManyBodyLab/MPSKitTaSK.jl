@@ -59,24 +59,27 @@ function task_lanczos(
     end
     TR = real(scalartype(phi0))
     TC = complex(scalartype(phi0))
-    n0 = norm(phi0)
+    n0 = _qp_norm(phi0)
     if n0 < alg.tol
         return TaSKResult(TR[], TR[], SymTridiagonal(TR[], TR[]), TR(b0 * n0), TC(expval), phi0, store_basis ? [phi0] : typeof(phi0)[])
     end
 
     phi_norm = copy(phi0)
-    rmul!(phi_norm, 1.0 / n0)
+    rmul!(phi_norm, inv(TR(n0)))
     total_b0 = TR(b0 * n0)
 
     E = MPSKit.effective_excitation_renormalization_energy(H, phi_norm, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
+    backend_eff = _effective_backend(alg.backend, phi0)
+    op = _ExcitationOp(H_eff, alg.alg_environments, backend_eff)
+    tol_eff = TR === Float64 ? alg.tol : max(alg.tol, Float64(eps(TR)^(3 / 4)))
 
-    iter = KrylovKit.LanczosIterator(x -> H_eff(x, alg.alg_environments; backend = alg.backend), phi_norm, alg.orth)
+    iter = KrylovKit.LanczosIterator(op, phi_norm, alg.orth)
     log = IterLog("TaSK")
     fact = with_verbosity(; alg.verbosity) do
         fact = KrylovKit.initialize(iter)
         @log_initialization loginit!(log, _lowest_ritz(fact)...)
-        while length(fact) < alg.krylovdim && KrylovKit.normres(fact) >= alg.tol
+        while length(fact) < alg.krylovdim && KrylovKit.normres(fact) >= tol_eff
             fact = KrylovKit.expand!(iter, fact)
             @log_iteration logiter!(log, length(fact), _lowest_ritz(fact)...)
         end

@@ -16,10 +16,11 @@ function tangent_variance_2site(
             renvs = envs
         end
     end
-    qpenvs = MPSKit.environments(phi, H, phi, alg_environments; lenvs = lenvs, renvs = renvs)
+    backend = _effective_backend(MPSKit.Defaults.backend(), phi)
+    qpenvs = MPSKit.environments(phi, H, phi, alg_environments; lenvs = lenvs, renvs = renvs, backend = backend)
     L = length(phi)
     TR = real(scalartype(phi))
-    var_sum = zero(TR)
+    var_sum = 0.0
 
     for l in 1:(L - 1)
         VL = phi.VLs[l]
@@ -30,28 +31,28 @@ function tangent_variance_2site(
             continue
         end
 
-        GL = MPSKit.leftenv(lenvs, l, phi.left_gs)
-        GR = MPSKit.rightenv(renvs, l + 1, phi.right_gs)
+        GL = MPSKit.leftenv(lenvs, l, phi.left_gs; backend)
+        GR = MPSKit.rightenv(renvs, l + 1, phi.right_gs; backend)
 
-        L_ex = GL * MPSKit.TransferMatrix(phi[l], H[l], VL)
+        L_ex = GL * MPSKit.TransferMatrix(phi[l], H[l], VL; backend)
         if l > 1
-            L_ex += qpenvs.leftBenvs[l] * MPSKit.TransferMatrix(phi.right_gs.AR[l], H[l], VL)
+            L_ex += qpenvs.leftBenvs[l] * MPSKit.TransferMatrix(phi.right_gs.AR[l], H[l], VL; backend)
         end
-        L_gs = GL * MPSKit.TransferMatrix(phi.left_gs.AL[l], H[l], VL)
+        L_gs = GL * MPSKit.TransferMatrix(phi.left_gs.AL[l], H[l], VL; backend)
 
         B_next = phi[l + 1]
         AL_next = phi.left_gs.AL[l + 1]
         W_next = H[l + 1]
 
-        @plansor Φ2[-1 -2; -3 -4] := L_gs[-1 5; 4] * B_next[4 2; -3 1] * W_next[5 -2; 2 3] * GR[1 3; -4]
-        @plansor Φ2[-1 -2; -3 -4] += L_ex[-1 4; -3 5] * AR_next[5 2; 1] * W_next[4 -2; 2 3] * GR[1 3; -4]
+        @plansor backend = backend Φ2[-1 -2; -3 -4] := L_gs[-1 5; 4] * B_next[4 2; -3 1] * W_next[5 -2; 2 3] * GR[1 3; -4]
+        @plansor backend = backend Φ2[-1 -2; -3 -4] += L_ex[-1 4; -3 5] * AR_next[5 2; 1] * W_next[4 -2; 2 3] * GR[1 3; -4]
         if l + 1 < L
             GBR = qpenvs.rightBenvs[l + 1]
-            @plansor Φ2[-1 -2; -3 -4] += L_gs[-1 2; 1] * AL_next[1 3; 4] * W_next[2 -2; 3 5] * GBR[4 5; -3 -4]
+            @plansor backend = backend Φ2[-1 -2; -3 -4] += ((L_gs[-1 2; 1] * AL_next[1 3; 4]) * W_next[2 -2; 3 5]) * GBR[4 5; -3 -4]
         end
 
-        @tensor Y[-1; -2 -3] := Φ2[-1 1; -2 2] * conj(VR[-3; 2 1])
-        var_sum += real(dot(Y, Y))
+        @tensor backend = backend Y[-1; -2 -3] := Φ2[-1 1; -2 2] * conj(VR[-3; 2 1])
+        var_sum += _tensor_norm2_f64(Y)
     end
-    return var_sum
+    return TR(var_sum)
 end

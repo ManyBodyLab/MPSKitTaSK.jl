@@ -5,19 +5,22 @@ Time-evolve the initial tangent vector within the stored Krylov basis: `exp(-i H
 """
 function task_time_evolve(res::TaSKResult, t::Real; scale_by_b0::Bool = false)
     isempty(res.basis) && throw(ArgumentError("TaSKResult basis was not stored (store_basis = false)"))
+    ref = res.basis[1]
+    TR = real(scalartype(ref))
     if isempty(res.energies)
-        phi_t = copy(res.basis[1])
-        rmul!(phi_t, scale_by_b0 ? res.b0 : 0.0)
+        phi_t = copy(ref)
+        rmul!(phi_t, scale_by_b0 ? res.b0 : zero(TR))
         return phi_t
     end
     m = length(res.basis)
     F = eigen(res.T_kr)
     U = F.vectors
     vals = F.values
-    prefactor = scale_by_b0 ? res.b0 : 1.0
-    TC = complex(promote_type(eltype(res.energies), eltype(res.weights), scalartype(res.basis[1]), typeof(t)))
+    t_eff = _match_dt(t, ref)
+    prefactor = scale_by_b0 ? res.b0 : one(TR)
+    TC = complex(promote_type(eltype(res.energies), eltype(res.weights), scalartype(ref), typeof(t_eff)))
     c = zeros(TC, m)
-    exp_factors = cis.(-vals .* t)
+    exp_factors = cis.(-vals .* t_eff)
     for j in 1:m
         val_j = zero(TC)
         for i in 1:m
@@ -26,7 +29,7 @@ function task_time_evolve(res::TaSKResult, t::Real; scale_by_b0::Bool = false)
         c[j] = prefactor * val_j
     end
 
-    phi_t = zerovector(res.basis[1])
+    phi_t = zerovector(ref)
     for j in 1:m
         if abs(c[j]) > 1.0e-15
             phi_t = add!!(phi_t, res.basis[j], c[j])
@@ -68,7 +71,10 @@ function MPSKit.timestep(
     )
     E = MPSKit.effective_excitation_renormalization_energy(H, phi, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    phi_next, _ = KrylovKit.exponentiate(x -> H_eff(x, alg_environments; backend = alg.backend), -im * dt, phi, alg.integrator)
+    backend_eff = _effective_backend(alg.backend, phi)
+    integ_eff = _effective_integrator(alg.integrator, phi)
+    op = _ExcitationOp(H_eff, alg_environments, backend_eff)
+    phi_next, _ = KrylovKit.exponentiate(op, -im * _match_dt(dt, phi), phi, integ_eff)
     return phi_next, lenvs
 end
 
@@ -90,14 +96,16 @@ function tdvp_correlator(
     )
     E = MPSKit.effective_excitation_renormalization_energy(H, qp, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    f = x -> H_eff(x, alg_environments; backend = alg.backend)
+    backend_eff = _effective_backend(alg.backend, qp)
+    integ_eff = _effective_integrator(alg.integrator, qp)
+    f = _ExcitationOp(H_eff, alg_environments, backend_eff)
 
     C = Vector{complex(scalartype(qp))}(undef, length(times))
     ϕ = copy(qp)
     t_prev = zero(eltype(times))
     for (i, t) in enumerate(times)
         if t != t_prev
-            ϕ, = KrylovKit.exponentiate(f, -im * (t - t_prev), ϕ, alg.integrator)
+            ϕ, = KrylovKit.exponentiate(f, -im * _match_dt(t - t_prev, qp), ϕ, integ_eff)
         end
         C[i] = dot(qp, ϕ)
         t_prev = t

@@ -80,6 +80,15 @@ _excitation_sector(O::Union{AbstractTensorMap, LocalMPO}) = _excitation_sector(l
 _left_unit_env(gs, site::Int, W::MPSKit.MPOTensor) =
     insertrightunit(MPSKit.l_LL(gs, site), 1; dual = isdual(space(W, 1)'))
 
+# Concrete function barriers so `@plansor` never specializes on `Any` / `Union` loop accumulators.
+function _apply_local_mpo_site(GL::AbstractTensorMap, A::AbstractTensorMap, W::AbstractTensorMap, R::AbstractTensorMap, backend)
+    return @plansor backend = backend Φ[-1 -2; -3 -4] := ((GL[-1 1; 2] * A[2 3; 4]) * W[1 -2; 3 5]) * R[4 5; -3 -4]
+end
+_transfer_right_local(R::AbstractTensorMap, W::AbstractTensorMap, A::AbstractTensorMap, Abar::AbstractTensorMap, backend) =
+    MPSKit.transfer_right(R, W, A, Abar; backend)
+_transfer_left_local(GL::AbstractTensorMap, A::AbstractTensorMap, W::AbstractTensorMap, Abar::AbstractTensorMap, backend) =
+    GL * MPSKit.TransferMatrix(A, W, Abar; backend)
+
 """
     _local_op_projection(Ws, gs, s::Int, left_gs = gs) -> (Φs, loc_ev)
 
@@ -92,25 +101,27 @@ function _local_op_projection(Ws::AbstractVector, gs, s::Int, left_gs = gs)
     N = length(Ws)
     sites = s:(s + N - 1)
     As = [i == 1 ? gs.AC[site] : gs.AR[site] for (i, site) in enumerate(sites)]
+    ref = As[1]
+    backend = _effective_backend(MPSKit.Defaults.backend(), ref)
+    Ws_dev = _match_storage_vec(Ws, ref)
 
     # right environments R[x m; u y] of the sites right of i, open in the auxiliary leg u
-    Vu = space(Ws[N], 4)'
+    Vu = space(Ws_dev[N], 4)'
     Rs = Vector{Any}(undef, N + 1)
-    Rs[N + 1] = permute(MPSKit.r_RR(gs, last(sites)) ⊗ id(storagetype(Ws[N]), Vu), ((1, 2), (4, 3)))
+    Rs[N + 1] = permute(MPSKit.r_RR(gs, last(sites)) ⊗ id(TensorKit.storagetype(Ws_dev[N]), Vu), ((1, 2), (4, 3)))
     for i in N:-1:2
-        A, W, Abar, R = As[i], Ws[i], left_gs.AR[sites[i]], Rs[i + 1]
-        Rs[i] = MPSKit.transfer_right(R, W, A, Abar)
+        A, W, Abar, R = As[i], Ws_dev[i], left_gs.AR[sites[i]], Rs[i + 1]
+        Rs[i] = _transfer_right_local(R, W, A, Abar, backend)
     end
 
     Φs = Vector{Any}(undef, N)
-    GL = _left_unit_env(gs, s, Ws[1])
+    GL = _left_unit_env(gs, s, Ws_dev[1])
     for i in 1:N
-        A, W, R = As[i], Ws[i], Rs[i + 1]
-        @plansor Φ[-1 -2; -3 -4] := GL[-1 1; 2] * A[2 3; 4] * W[1 -2; 3 5] * R[4 5; -3 -4]
-        Φs[i] = Φ
-        i < N && (GL = GL * MPSKit.TransferMatrix(A, W, left_gs.AL[sites[i]]))
+        A, W, R = As[i], Ws_dev[i], Rs[i + 1]
+        Φs[i] = _apply_local_mpo_site(GL, A, W, R, backend)
+        i < N && (GL = _transfer_left_local(GL, A, W, left_gs.AL[sites[i]], backend))
     end
-    loc_ev = isunit(_excitation_sector(Ws)) ? inner(_with_util(gs.AC[s], Φs[1]), Φs[1]) : zero(scalartype(Φs[1]))
+    loc_ev = isunit(_excitation_sector(Ws_dev)) ? inner(_with_util(gs.AC[s], Φs[1]), Φs[1]) : zero(scalartype(Φs[1]))
     return Φs, loc_ev
 end
 
