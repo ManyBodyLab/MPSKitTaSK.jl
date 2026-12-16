@@ -96,6 +96,14 @@ end
         ref = isnothing(ref) ? term : add(ref, term)
     end
     @test norm(scale(qp, b0) - ref) < 1.0e-10
+
+    # all-nothing ops and all-zero amplitudes clear a non-zero qp (isnothing(ℓ0) branch)
+    qp_nil, ev_nil = project_tangent!(copy(qp), fill(nothing, L), gs)
+    @test iszero(norm(qp_nil))
+    @test iszero(ev_nil)
+    qp_zero, ev_zero = project_tangent!(copy(qp), fill(Sz, L), gs; amplitudes = zeros(L))
+    @test iszero(norm(qp_zero))
+    @test iszero(ev_zero)
 end
 
 @testset "local operators with fermionic sectors" begin
