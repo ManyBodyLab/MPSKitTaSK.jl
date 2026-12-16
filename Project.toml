@@ -19,7 +19,7 @@ MPSKitTaSKPlotsExt = "Plots"
 [compat]
 KrylovKit = "0.10"
 LinearAlgebra = "1"
-MPSKit = "0.14, 0.15"
+MPSKit = ">= 0.14"
 Plots = "1"
 TensorKit = "0.17"
 VectorInterface = "0.6, 0.7"

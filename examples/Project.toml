@@ -10,7 +10,7 @@ TensorKit = "07d1fe3e-3e46-537d-9eac-e9e13d0d4cec"
 MPSKitTaSK = {path = ".."}
 
 [compat]
-MPSKit = "0.14, 0.15"
+MPSKit = ">= 0.14"
 MPSKitModels = "0.4"
 Plots = "1"
 TensorKit = "0.17"
