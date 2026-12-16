@@ -16,6 +16,13 @@ function tangent_variance_2site(
             renvs = envs
         end
     end
+    H, phi, lenvs, renvs = _gpu_uniform_complex(H, phi, lenvs, renvs)
+    if isnothing(lenvs)
+        lenvs = MPSKit.environments(phi.left_gs, H, phi.left_gs)
+    end
+    if isnothing(renvs)
+        renvs = MPSKit.istopological(phi) ? MPSKit.environments(phi.right_gs, H, phi.right_gs) : lenvs
+    end
     backend = _effective_backend(MPSKit.Defaults.backend(), phi)
     qpenvs = MPSKit.environments(phi, H, phi, alg_environments; lenvs = lenvs, renvs = renvs, backend = backend)
     L = length(phi)

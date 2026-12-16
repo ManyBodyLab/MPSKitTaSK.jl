@@ -51,8 +51,12 @@ function task_lanczos(
         expval::Number = 0.0,
         store_basis::Bool = true
     )
+    if isnothing(lenvs) && !isnothing(envs)
+        lenvs = envs
+    end
+    H, phi0, lenvs, renvs = _gpu_uniform_complex(H, phi0, lenvs, renvs)
     if isnothing(lenvs)
-        lenvs = isnothing(envs) ? MPSKit.environments(phi0.left_gs, H, phi0.left_gs) : envs
+        lenvs = MPSKit.environments(phi0.left_gs, H, phi0.left_gs)
     end
     if isnothing(renvs)
         renvs = !MPSKit.istopological(phi0) ? lenvs : MPSKit.environments(phi0.right_gs, H, phi0.right_gs)

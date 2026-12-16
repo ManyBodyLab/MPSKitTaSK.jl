@@ -80,14 +80,34 @@ _excitation_sector(O::Union{AbstractTensorMap, LocalMPO}) = _excitation_sector(l
 _left_unit_env(gs, site::Int, W::MPSKit.MPOTensor) =
     insertrightunit(MPSKit.l_LL(gs, site), 1; dual = isdual(space(W, 1)'))
 
-# Concrete function barriers so `@plansor` never specializes on `Any` / `Union` loop accumulators.
+@inline _is_bosonic(t::AbstractTensorMap) = BraidingStyle(sectortype(t)) isa Bosonic
+
+# Concrete function barriers so `@tensor` (Bosonic) / `@plansor` (non-Bosonic) never specialize on `Any` / `Union` loop accumulators.
 function _apply_local_mpo_site(GL::AbstractTensorMap, A::AbstractTensorMap, W::AbstractTensorMap, R::AbstractTensorMap, backend)
-    return @plansor backend = backend Φ[-1 -2; -3 -4] := ((GL[-1 1; 2] * A[2 3; 4]) * W[1 -2; 3 5]) * R[4 5; -3 -4]
+    T_eff = promote_type(scalartype(GL), scalartype(A), scalartype(W), scalartype(R))
+    GL_e = _ensure_gpu_eltype(GL, T_eff)
+    A_e = _ensure_gpu_eltype(A, T_eff)
+    W_e = _ensure_gpu_eltype(W, T_eff)
+    R_e = _ensure_gpu_eltype(R, T_eff)
+    if _is_bosonic(A_e)
+        return @tensor backend = backend Φ[-1 -2; -3 -4] := ((GL_e[-1 1; 2] * A_e[2 3; 4]) * W_e[1 -2; 3 5]) * R_e[4 5; -3 -4]
+    end
+    return @plansor backend = backend Φ[-1 -2; -3 -4] := ((GL_e[-1 1; 2] * A_e[2 3; 4]) * W_e[1 -2; 3 5]) * R_e[4 5; -3 -4]
 end
-_transfer_right_local(R::AbstractTensorMap, W::AbstractTensorMap, A::AbstractTensorMap, Abar::AbstractTensorMap, backend) =
-    MPSKit.transfer_right(R, W, A, Abar; backend)
-_transfer_left_local(GL::AbstractTensorMap, A::AbstractTensorMap, W::AbstractTensorMap, Abar::AbstractTensorMap, backend) =
-    GL * MPSKit.TransferMatrix(A, W, Abar; backend)
+function _transfer_right_local(R::AbstractTensorMap, W::AbstractTensorMap, A::AbstractTensorMap, Abar::AbstractTensorMap, backend)
+    T_eff = promote_type(scalartype(R), scalartype(W), scalartype(A), scalartype(Abar))
+    return MPSKit.transfer_right(
+        _ensure_gpu_eltype(R, T_eff), _ensure_gpu_eltype(W, T_eff),
+        _ensure_gpu_eltype(A, T_eff), _ensure_gpu_eltype(Abar, T_eff); backend
+    )
+end
+function _transfer_left_local(GL::AbstractTensorMap, A::AbstractTensorMap, W::AbstractTensorMap, Abar::AbstractTensorMap, backend)
+    T_eff = promote_type(scalartype(GL), scalartype(A), scalartype(W), scalartype(Abar))
+    return _ensure_gpu_eltype(GL, T_eff) * MPSKit.TransferMatrix(
+        _ensure_gpu_eltype(A, T_eff), _ensure_gpu_eltype(W, T_eff),
+        _ensure_gpu_eltype(Abar, T_eff); backend
+    )
+end
 
 """
     _local_op_projection(Ws, gs, s::Int, left_gs = gs) -> (Φs, loc_ev)
@@ -107,21 +127,33 @@ function _local_op_projection(Ws::AbstractVector, gs, s::Int, left_gs = gs)
 
     # right environments R[x m; u y] of the sites right of i, open in the auxiliary leg u
     Vu = space(Ws_dev[N], 4)'
-    Rs = Vector{Any}(undef, N + 1)
-    Rs[N + 1] = permute(MPSKit.r_RR(gs, last(sites)) ⊗ id(TensorKit.storagetype(Ws_dev[N]), Vu), ((1, 2), (4, 3)))
+    T_r = promote_type(scalartype(gs), scalartype(Ws_dev[N]))
+    r_rr = _ensure_gpu_eltype(MPSKit.r_RR(gs, last(sites)), T_r)
+    id_u = id(TensorKit.similarstoragetype(Ws_dev[N], T_r), Vu)
+    R_end = permute(r_rr ⊗ id_u, ((1, 2), (4, 3)))
+    Rs = Vector{typeof(R_end)}(undef, N + 1)
+    Rs[N + 1] = R_end
     for i in N:-1:2
         A, W, Abar, R = As[i], Ws_dev[i], left_gs.AR[sites[i]], Rs[i + 1]
         Rs[i] = _transfer_right_local(R, W, A, Abar, backend)
     end
 
-    Φs = Vector{Any}(undef, N)
     GL = _left_unit_env(gs, s, Ws_dev[1])
-    for i in 1:N
-        A, W, R = As[i], Ws_dev[i], Rs[i + 1]
-        Φs[i] = _apply_local_mpo_site(GL, A, W, R, backend)
-        i < N && (GL = _transfer_left_local(GL, A, W, left_gs.AL[sites[i]], backend))
+    if N > 1 && scalartype(GL) !== scalartype(R_end)
+        GL = _match_storage(GL, R_end)
     end
-    loc_ev = isunit(_excitation_sector(Ws_dev)) ? inner(_with_util(gs.AC[s], Φs[1]), Φs[1]) : zero(scalartype(Φs[1]))
+    Φ1 = _apply_local_mpo_site(GL, As[1], Ws_dev[1], Rs[2], backend)
+    Φs = Vector{typeof(Φ1)}(undef, N)
+    Φs[1] = Φ1
+    for i in 2:N
+        GL = _transfer_left_local(GL, As[i - 1], Ws_dev[i - 1], left_gs.AL[sites[i - 1]], backend)
+        Φs[i] = _apply_local_mpo_site(GL, As[i], Ws_dev[i], Rs[i + 1], backend)
+    end
+    loc_ev = if isunit(_excitation_sector(Ws_dev))
+        inner(_ensure_gpu_eltype(_with_util(gs.AC[s], Φs[1]), scalartype(Φs[1])), Φs[1])
+    else
+        zero(scalartype(Φs[1]))
+    end
     return Φs, loc_ev
 end
 

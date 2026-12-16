@@ -2,40 +2,102 @@
 
 
 """
-    _set_qp_from_3leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor)
+    _set_qp_from_3leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor, [backend])
 
 Project a 3-leg tensor `ϕ` (V_left ⊗ V_phys ← V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
-function _set_qp_from_3leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor)
+function _set_qp_from_3leg!(
+        qp::MPSKit.LeftGaugedQP, i::Int, ϕ::MPSKit.MPSTensor,
+        backend = _effective_backend(MPSKit.Defaults.backend(), qp)
+    )
     dim(space(qp.Xs[i])) == 0 && return qp
-    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
-    @plansor backend = backend X_2leg[-1; -2] := conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2]
-    u = ones(TensorKit.storagetype(qp.Xs[i]), space(qp.Xs[i], 2)')
-    @plansor backend = backend qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
+    T_eff = scalartype(qp.Xs[i])
+    VL_e = _ensure_gpu_eltype(qp.VLs[i], T_eff)
+    ϕ_e = _ensure_gpu_eltype(ϕ, T_eff)
+    if _is_bosonic(ϕ_e)
+        @tensor backend = backend X_2leg[-1; -2] := conj(VL_e[1 2; -1]) * ϕ_e[1 2; -2]
+        u = ones(TensorKit.storagetype(qp.Xs[i]), space(qp.Xs[i], 2)')
+        @tensor backend = backend qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
+    else
+        @plansor backend = backend X_2leg[-1; -2] := conj(VL_e[1 2; -1]) * ϕ_e[1 2; -2]
+        u = ones(TensorKit.storagetype(qp.Xs[i]), space(qp.Xs[i], 2)')
+        @plansor backend = backend qp.Xs[i][-1; -2 -3] = X_2leg[-1; -3] * conj(u[-2])
+    end
     return qp
 end
 
 """
-    _set_qp_from_4leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ)
+    _set_qp_from_4leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ, [backend])
 
 Project a 4-leg tensor `ϕ` (V_left ⊗ V_phys ← V_util ⊗ V_right) onto `qp.VLs[i]` and store in `qp.Xs[i]`.
 """
-function _set_qp_from_4leg!(qp::MPSKit.LeftGaugedQP, i::Int, ϕ::AbstractTensorMap)
+function _set_qp_from_4leg!(
+        qp::MPSKit.LeftGaugedQP, i::Int, ϕ::AbstractTensorMap,
+        backend = _effective_backend(MPSKit.Defaults.backend(), qp)
+    )
     dim(space(qp.Xs[i])) == 0 && return qp
-    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
-    @plansor backend = backend qp.Xs[i][-1; -2 -3] = conj(qp.VLs[i][1 2; -1]) * ϕ[1 2; -2 -3]
+    T_eff = scalartype(qp.Xs[i])
+    VL_e = _ensure_gpu_eltype(qp.VLs[i], T_eff)
+    ϕ_e = _ensure_gpu_eltype(ϕ, T_eff)
+    if _is_bosonic(ϕ_e)
+        @tensor backend = backend qp.Xs[i][-1; -2 -3] = conj(VL_e[1 2; -1]) * ϕ_e[1 2; -2 -3]
+    else
+        @plansor backend = backend qp.Xs[i][-1; -2 -3] = conj(VL_e[1 2; -1]) * ϕ_e[1 2; -2 -3]
+    end
     return qp
 end
 
-# Concrete function barriers so `@plansor` never specializes on `Any` / `Union` accumulators.
+# Concrete function barriers so `@tensor` / `@plansor` never specialize on `Any` / `Union` accumulators.
 function _contract_left_env(AL::AbstractTensorMap, Φ::AbstractTensorMap, backend)
-    return @plansor backend = backend J[-1; -2 -3] := conj(AL[1 2; -1]) * Φ[1 2; -2 -3]
+    T_eff = promote_type(scalartype(AL), scalartype(Φ))
+    AL_e = _ensure_gpu_eltype(AL, T_eff)
+    Φ_e = _ensure_gpu_eltype(Φ, T_eff)
+    if _is_bosonic(AL_e)
+        return @tensor backend = backend J[-1; -2 -3] := conj(AL_e[1 2; -1]) * Φ_e[1 2; -2 -3]
+    end
+    return @plansor backend = backend J[-1; -2 -3] := conj(AL_e[1 2; -1]) * Φ_e[1 2; -2 -3]
 end
 function _propagate_right(Z::AbstractTensorMap, AR::AbstractTensorMap, backend)
-    return @plansor backend = backend ϕ_prop[-1 -2; -3 -4] := Z[-1; -3 1] * AR[1 -2; -4]
+    T_eff = promote_type(scalartype(Z), scalartype(AR))
+    Z_e = _ensure_gpu_eltype(Z, T_eff)
+    AR_e = _ensure_gpu_eltype(AR, T_eff)
+    if _is_bosonic(AR_e)
+        return @tensor backend = backend ϕ_prop[-1 -2; -3 -4] := Z_e[-1; -3 1] * AR_e[1 -2; -4]
+    end
+    return @plansor backend = backend ϕ_prop[-1 -2; -3 -4] := Z_e[-1; -3 1] * AR_e[1 -2; -4]
 end
 
-# zero tensors `ϕ[l p; u r]` and `J[l; u r]` matching the parametrization of `qp.Xs[pos]`
+_op_is_complex(op::TensorMap) = scalartype(op) <: Complex && !_all_zero_imag(op.data)
+_op_is_complex(op::AbstractTensorMap) = scalartype(op) <: Complex
+_op_is_complex(op::LocalMPO) = any(_op_is_complex, op.Ws)
+_op_is_complex(::Nothing) = false
+
+function _realify_if_exact(op::TensorMap{T}) where {T <: Complex}
+    if op.data isa Array && _all_zero_imag(op.data)
+        return TensorMap{real(T)}(real.(op.data), space(op))
+    end
+    return op
+end
+_realify_if_exact(op) = op
+
+function _normalize_amplitudes(amplitudes, n_ops::Int, ::Type{TS}) where {TS <: Number}
+    TR = real(TS)
+    if isnothing(amplitudes)
+        return ones(TS, n_ops)
+    end
+    length(amplitudes) == n_ops || throw(DimensionMismatch("Expected $n_ops amplitudes, got $(length(amplitudes))"))
+    if TS <: Complex
+        return amplitudes isa Vector{TS} ? amplitudes : collect(TS, amplitudes)
+    elseif eltype(amplitudes) <: Real
+        return amplitudes isa Vector{TR} ? amplitudes : collect(TR, amplitudes)
+    elseif all(_is_zero_imag, amplitudes)
+        return TR[TR(real(a)) for a in amplitudes]
+    else
+        return collect(complex(TR), amplitudes)
+    end
+end
+
+# zero tensors `ϕ[l p; u r]` matching the parametrization of `qp.Xs[pos]`
 _zero_util_tensor(qp, gs, pos, TC) =
     zeros(TensorKit.similarstoragetype(gs.AC[pos], TC), codomain(gs.AC[pos]) ← domain(qp.Xs[pos]))
 
@@ -55,6 +117,8 @@ end
 In-place projection of `∑ℓ amplitudes[ℓ] * ops[ℓ] |gs⟩` onto the 1-site tangent space `qp::FiniteQP`,
 where `ops[ℓ]` acts on the sites `ℓ, …, ℓ + N - 1`.
 Arbitrary N-site operators are supported by decomposing them into local MPOs (see [`local_mpo`](@ref)).
+If `qp` has real scalar type and any amplitude or operator has a non-zero imaginary part,
+`qp` is promoted to `complex(scalartype(qp))` before projection.
 """
 function project_tangent!(
         qp::MPSKit.FiniteQP, ops::AbstractVector, gs::MPSKit.AbstractFiniteMPS = qp.right_gs;
@@ -64,50 +128,67 @@ function project_tangent!(
     L = length(gs)
     n_ops = length(ops)
     n_ops <= L || throw(DimensionMismatch("Expected at most $L operators for FiniteMPS of length $L, got $n_ops"))
-    TC = complex(promote_type(scalartype(qp), scalartype(gs), isnothing(amplitudes) ? scalartype(qp) : eltype(amplitudes)))
-    amps = isnothing(amplitudes) ? ones(TC, n_ops) : amplitudes
-    length(amps) == n_ops || throw(DimensionMismatch("Expected $n_ops amplitudes, got $(length(amps))"))
+    TS = scalartype(gs)
+    amps = _normalize_amplitudes(amplitudes, n_ops, TS)
+    needs_complex = (eltype(amps) <: Complex) || (TS <: Complex) || any(
+        s -> !isnothing(ops[s]) && !iszero(amps[s]) && _op_is_complex(ops[s]),
+        1:n_ops,
+    )
+    TC = needs_complex ? complex(real(TS)) : real(TS)
+    qp_eff = scalartype(qp) === TC ? qp : zerovector(qp, TC)
+    amps_eff = eltype(amps) === TC ? amps : collect(TC, amps)
+    return _project_tangent!(qp_eff, ops, gs, amps_eff, TC)
+end
 
+function _project_tangent!(
+        qp::MPSKit.FiniteQP, ops::AbstractVector, gs::MPSKit.AbstractFiniteMPS,
+        amps::Vector{TC}, ::Type{TC}
+    ) where {TC <: Number}
+    L = length(gs)
+    n_ops = length(ops)
     istriv = MPSKit.istrivial(qp)
     backend = _effective_backend(MPSKit.Defaults.backend(), qp)
     ϕ_locs = [_zero_util_tensor(qp, gs, ℓ, TC) for ℓ in 1:L]
-    Js = Vector{Any}(nothing, L)
+    J_type = eltype(qp.Xs)
+    Js = Vector{Union{Nothing, J_type}}(nothing, L)
     expval = zero(TC)
 
     for s in 1:n_ops
         op = ops[s]
         (isnothing(op) || iszero(amps[s])) && continue
-        Ws = local_mpo(op)
+        op_clean = TC <: Real ? _realify_if_exact(op) : op
+        Ws = local_mpo(op_clean)
         e = s + length(Ws) - 1
         e <= L || throw(ArgumentError("operator at site $s acts on $(length(Ws)) sites and exceeds the chain of length $L"))
         Φs, loc_ev = _local_op_projection(Ws, gs, s, qp.left_gs)
         if istriv
-            expval += TC(amps[s]) * loc_ev
+            expval += amps[s] * TC(loc_ev)
         end
         for (i, Φ) in enumerate(Φs)
             ℓ = s + i - 1
             if istriv
-                Φ = add!!(Φ, _with_util(gs.AC[ℓ], Φ), -loc_ev)
+                Φ = add!!(Φ, _ensure_gpu_eltype(_with_util(gs.AC[ℓ], Φ), scalartype(Φ)), -loc_ev)
             end
-            ϕ_locs[ℓ] = add!!(ϕ_locs[ℓ], Φ, amps[s])
+            ϕ_locs[ℓ] = add!!(ϕ_locs[ℓ], _ensure_gpu_eltype(Φ, TC), amps[s])
             if ℓ == e
                 J = _contract_left_env(qp.left_gs.AL[ℓ], Φ, backend)
-                Js[ℓ] = isnothing(Js[ℓ]) ? scale!!(J, amps[s]) : add!!(Js[ℓ], J, amps[s])
+                J_scaled = scale!!(J, amps[s])
+                Js[ℓ] = isnothing(Js[ℓ]) ? J_scaled : add!!(Js[ℓ], J_scaled)
             end
         end
     end
 
-    Z = nothing
+    Z::Union{Nothing, J_type} = nothing
     for ℓ in 1:L
         ϕ_tot = copy(ϕ_locs[ℓ])
-        Z_next = Js[ℓ]
+        Z_next::Union{Nothing, J_type} = Js[ℓ]
         if !isnothing(Z)
             ϕ_prop = _propagate_right(Z, gs.AR[ℓ], backend)
             ϕ_tot = add!!(ϕ_tot, ϕ_prop)
             Z_prop = _contract_left_env(qp.left_gs.AL[ℓ], ϕ_prop, backend)
             Z_next = isnothing(Z_next) ? Z_prop : add!!(Z_next, Z_prop)
         end
-        _set_qp_from_4leg!(qp, ℓ, ϕ_tot)
+        _set_qp_from_4leg!(qp, ℓ, ϕ_tot, backend)
         Z = Z_next
     end
 
@@ -126,11 +207,9 @@ function project_tangent(
         sector = nothing,
         kwargs...
     )
-    TC = complex(scalartype(gs))
     TR = real(scalartype(gs))
-    amps_c = isnothing(amplitudes) ? ones(TC, length(ops)) : (amplitudes isa Vector{TC} ? amplitudes : collect(TC, amplitudes))
-    qp = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = isnothing(sector) ? _ops_sector(ops) : sector)
-    _, expval = project_tangent!(qp, ops, gs; amplitudes = amps_c)
+    qp0 = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = isnothing(sector) ? _ops_sector(ops) : sector)
+    qp, expval = project_tangent!(qp0, ops, gs; amplitudes = amplitudes)
     b0 = TR(_qp_norm(qp))
     if b0 > 0
         rmul!(qp, inv(b0))
@@ -151,13 +230,14 @@ function project_tangent(
         kwargs...
     )
     L = length(gs)
-    TC = complex(scalartype(gs))
+    TR = real(scalartype(gs))
     n_ops = L - _nsites(op) + 1
     1 <= site <= n_ops || throw(BoundsError(1:n_ops, site))
-    ops = Vector{Any}(nothing, n_ops)
+    ops = Vector{Union{Nothing, typeof(op)}}(nothing, n_ops)
     ops[site] = op
-    amps = zeros(TC, n_ops)
-    amps[site] = TC(amplitude)
+    TA = (scalartype(gs) <: Complex || !_is_zero_imag(amplitude)) ? complex(TR) : TR
+    amps = zeros(TA, n_ops)
+    amps[site] = TA <: Real ? TA(real(amplitude)) : TA(amplitude)
     return project_tangent(ops, gs; amplitudes = amps, left_gs = left_gs, sector = sector)
 end
 
@@ -175,14 +255,30 @@ function _project_tangent_sites(
     )
     amps = !isnothing(amplitudes) ? amplitudes : coeffs
     if !isnothing(amps)
-        TC = complex(scalartype(gs))
-        amps_c = amps isa Vector{TC} ? amps : collect(TC, amps)
-        ops = fill(op, length(amps_c))
-        return project_tangent(ops, gs; amplitudes = amps_c, left_gs = left_gs, sector = sector)
+        amps_norm = _normalize_amplitudes(amps, length(amps), scalartype(gs))
+        ops = fill(op, length(amps_norm))
+        return project_tangent(ops, gs; amplitudes = amps_norm, left_gs = left_gs, sector = sector)
     end
     n_ops = length(gs) - _nsites(op) + 1
     pos_val = isnothing(site) ? cld(n_ops, 2) : site
     return project_tangent(op, pos_val, gs; amplitude = amplitude, left_gs = left_gs, sector = sector)
+end
+
+function _momentum_amplitudes(amps, momentum::Real, L::Int, ::Type{TS}) where {TS <: Number}
+    n = length(amps)
+    TR = real(TS)
+    m_int = round(Int, momentum * L / (2π))
+    m_mod = mod(m_int, L)
+    if m_mod == 0
+        return _normalize_amplitudes(amps, n, TS)
+    elseif iseven(L) && m_mod == L ÷ 2
+        amps_norm = _normalize_amplitudes(amps, n, TS)
+        return [isodd(j) ? -amps_norm[j] : amps_norm[j] for j in 1:n]
+    else
+        TC = complex(TR)
+        amps_c = collect(TC, amps)
+        return [amps_c[j] * TC(cis(Float64(momentum) * j)) for j in 1:n]
+    end
 end
 
 """
@@ -198,12 +294,13 @@ function project_tangent(
         sector = nothing,
         kwargs...
     )
-    _check_finite_momentum(momentum, length(gs))
-    TC = complex(scalartype(gs))
+    L = length(gs)
+    _check_finite_momentum(momentum, L)
+    TR = real(scalartype(gs))
     n = length(ops)
-    amps = isnothing(amplitudes) ? fill(TC(1.0 / sqrt(n)), n) : collect(TC, amplitudes)
-    length(amps) == n || throw(DimensionMismatch("Expected $n amplitudes, got $(length(amps))"))
-    amps_k = [amps[j] * cis(momentum * j) for j in 1:n]
+    amps_in = isnothing(amplitudes) ? fill(TR(1.0 / sqrt(n)), n) : amplitudes
+    length(amps_in) == n || throw(DimensionMismatch("Expected $n amplitudes, got $(length(amps_in))"))
+    amps_k = _momentum_amplitudes(amps_in, momentum, L, scalartype(gs))
     return project_tangent(ops, gs; amplitudes = amps_k, left_gs = left_gs, sector = sector)
 end
 
@@ -225,7 +322,7 @@ function project_tangent(
         envs = nothing,
         kwargs...
     )
-    TC = complex(scalartype(gs))
+    TR = real(scalartype(gs))
     amps_in = !isnothing(amplitudes) ? amplitudes : coeffs
     if !isnothing(amps_in)
         ops = fill(op, length(amps_in))
@@ -233,12 +330,13 @@ function project_tangent(
     end
     n_ops = length(gs) - _nsites(op) + 1
     ops = fill(op, n_ops)
-    amps = zeros(TC, n_ops)
+    TA = (scalartype(gs) <: Complex || !_is_zero_imag(amplitude)) ? complex(TR) : TR
+    amps = zeros(TA, n_ops)
     if isnothing(site)
-        fill!(amps, TC(amplitude / sqrt(n_ops)))
+        fill!(amps, TA <: Real ? TA(real(amplitude) / sqrt(n_ops)) : TA(amplitude / sqrt(n_ops)))
     else
         1 <= site <= n_ops || throw(BoundsError(1:n_ops, site))
-        amps[site] = TC(amplitude)
+        amps[site] = TA <: Real ? TA(real(amplitude)) : TA(amplitude)
     end
     return project_tangent(ops, gs, momentum; amplitudes = amps, left_gs = left_gs, sector = sector)
 end
@@ -272,16 +370,34 @@ function project_tangent(
         envs = nothing,
         kwargs...
     )
-    TC = complex(scalartype(gs))
     TR = real(scalartype(gs))
-    mpo_envs = isnothing(envs) ? MPSKit.environments(left_gs, O, gs) : envs
+    need_complex_envs = isnothing(envs) && scalartype(O) <: Complex &&
+        (scalartype(gs) <: Real || scalartype(left_gs) <: Real)
+    gs_env = need_complex_envs ? complex(gs) : gs
+    left_gs_env = need_complex_envs ? (left_gs === gs ? gs_env : complex(left_gs)) : left_gs
+    mpo_envs = isnothing(envs) ? MPSKit.environments(left_gs_env, O, gs_env) : envs
     qp = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = something(sector, one(sectortype(gs))))
+    backend = _effective_backend(MPSKit.Defaults.backend(), qp)
     for ℓ in 1:length(gs)
-        H_ac = MPSKit.AC_hamiltonian(ℓ, gs, O, left_gs, mpo_envs)
-        ϕ = H_ac(gs.AC[ℓ])
-        _set_qp_from_3leg!(qp, ℓ, ϕ)
+        H_ac = MPSKit.AC_hamiltonian(ℓ, gs_env, O, left_gs_env, mpo_envs)
+        ϕ = H_ac(gs_env.AC[ℓ])
+        if scalartype(ϕ) <: Complex && scalartype(qp) <: Real
+            TC = complex(TR)
+            qp_c = zerovector(qp, TC)
+            for j in 1:(ℓ - 1)
+                VectorInterface.scale!(qp_c.Xs[j], _ensure_gpu_eltype(qp.Xs[j], TC), one(TC))
+            end
+            qp = qp_c
+        end
+        _set_qp_from_3leg!(qp, ℓ, ϕ, backend)
     end
-    expval = MPSKit.istrivial(qp) ? TC(MPSKit.expectation_value(gs, O, mpo_envs)) : zero(TC)
+    T_qp = scalartype(qp)
+    expval = if MPSKit.istrivial(qp)
+        ev = MPSKit.expectation_value(gs_env, O, mpo_envs)
+        T_qp <: Real ? T_qp(real(ev)) : T_qp(ev)
+    else
+        zero(T_qp)
+    end
     b0 = TR(_qp_norm(qp))
     if b0 > 0
         rmul!(qp, inv(b0))

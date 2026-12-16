@@ -1,3 +1,14 @@
+function _promote_qp_complex(phi::MPSKit.QP)
+    TS = scalartype(phi)
+    TS <: Complex && return phi
+    TC = complex(TS)
+    phi_c = zerovector(phi, TC)
+    for j in eachindex(phi.Xs)
+        VectorInterface.scale!(phi_c.Xs[j], _ensure_gpu_eltype(phi.Xs[j], TC), one(TC))
+    end
+    return phi_c
+end
+
 """
     task_time_evolve(res::TaSKResult, t::Real; scale_by_b0 = false)
 
@@ -29,10 +40,17 @@ function task_time_evolve(res::TaSKResult, t::Real; scale_by_b0::Bool = false)
         c[j] = prefactor * val_j
     end
 
-    phi_t = zerovector(ref)
+    phi_t = zerovector(ref, TC)
     for j in 1:m
         if abs(c[j]) > 1.0e-15
-            phi_t = add!!(phi_t, res.basis[j], c[j])
+            b_j = res.basis[j]
+            if scalartype(b_j) !== TC
+                t_b = _ref_tensor(b_j)
+                if !isnothing(t_b) && !(t_b.data isa Array)
+                    b_j = _promote_qp_complex(b_j)
+                end
+            end
+            phi_t = add!!(phi_t, b_j, c[j])
         end
     end
     return phi_t
@@ -65,16 +83,24 @@ end
 function MPSKit.timestep(
         phi::MPSKit.QP, H, t::Number, dt::Number, alg::MPSKit.TDVP, envs = nothing;
         gs_envs = nothing,
-        lenvs = !isnothing(envs) ? envs : (!isnothing(gs_envs) ? gs_envs : MPSKit.environments(phi.left_gs, H, phi.left_gs)),
-        renvs = !MPSKit.istopological(phi) ? lenvs : MPSKit.environments(phi.right_gs, H, phi.right_gs),
+        lenvs = !isnothing(envs) ? envs : (!isnothing(gs_envs) ? gs_envs : nothing),
+        renvs = nothing,
         alg_environments = MPSKit.Defaults.alg_environments()
     )
-    E = MPSKit.effective_excitation_renormalization_energy(H, phi, lenvs, renvs)
+    H, phi_c, lenvs, renvs = _gpu_uniform_complex(H, phi, lenvs, renvs; force_complex = true)
+    phi_c = _promote_qp_complex(phi_c)
+    if isnothing(lenvs)
+        lenvs = MPSKit.environments(phi_c.left_gs, H, phi_c.left_gs)
+    end
+    if isnothing(renvs)
+        renvs = !MPSKit.istopological(phi_c) ? lenvs : MPSKit.environments(phi_c.right_gs, H, phi_c.right_gs)
+    end
+    E = MPSKit.effective_excitation_renormalization_energy(H, phi_c, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    backend_eff = _effective_backend(alg.backend, phi)
-    integ_eff = _effective_integrator(alg.integrator, phi)
+    backend_eff = _effective_backend(alg.backend, phi_c)
+    integ_eff = _effective_integrator(alg.integrator, phi_c)
     op = _ExcitationOp(H_eff, alg_environments, backend_eff)
-    phi_next, _ = KrylovKit.exponentiate(op, -im * _match_dt(dt, phi), phi, integ_eff)
+    phi_next, _ = KrylovKit.exponentiate(op, -im * _match_dt(dt, phi_c), phi_c, integ_eff)
     return phi_next, lenvs
 end
 
@@ -90,24 +116,32 @@ function tdvp_correlator(
         alg::MPSKit.TDVP = MPSKit.TDVP(),
         gs_envs = nothing,
         envs = gs_envs,
-        lenvs = isnothing(envs) ? MPSKit.environments(qp.left_gs, H, qp.left_gs) : envs,
-        renvs = !MPSKit.istopological(qp) ? lenvs : MPSKit.environments(qp.right_gs, H, qp.right_gs),
+        lenvs = nothing,
+        renvs = nothing,
         alg_environments = MPSKit.Defaults.alg_environments()
     )
-    E = MPSKit.effective_excitation_renormalization_energy(H, qp, lenvs, renvs)
+    H, qp_c, lenvs, renvs = _gpu_uniform_complex(H, qp, isnothing(lenvs) ? envs : lenvs, renvs; force_complex = true)
+    qp_c = _promote_qp_complex(qp_c)
+    if isnothing(lenvs)
+        lenvs = MPSKit.environments(qp_c.left_gs, H, qp_c.left_gs)
+    end
+    if isnothing(renvs)
+        renvs = !MPSKit.istopological(qp_c) ? lenvs : MPSKit.environments(qp_c.right_gs, H, qp_c.right_gs)
+    end
+    E = MPSKit.effective_excitation_renormalization_energy(H, qp_c, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
-    backend_eff = _effective_backend(alg.backend, qp)
-    integ_eff = _effective_integrator(alg.integrator, qp)
+    backend_eff = _effective_backend(alg.backend, qp_c)
+    integ_eff = _effective_integrator(alg.integrator, qp_c)
     f = _ExcitationOp(H_eff, alg_environments, backend_eff)
 
-    C = Vector{complex(scalartype(qp))}(undef, length(times))
-    ϕ = copy(qp)
+    C = Vector{complex(scalartype(qp_c))}(undef, length(times))
+    ϕ = copy(qp_c)
     t_prev = zero(eltype(times))
     for (i, t) in enumerate(times)
         if t != t_prev
-            ϕ, = KrylovKit.exponentiate(f, -im * _match_dt(t - t_prev, qp), ϕ, integ_eff)
+            ϕ, = KrylovKit.exponentiate(f, -im * _match_dt(t - t_prev, qp_c), ϕ, integ_eff)
         end
-        C[i] = dot(qp, ϕ)
+        C[i] = dot(qp_c, ϕ)
         t_prev = t
     end
     return C
