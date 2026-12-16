@@ -153,7 +153,7 @@ end
 # Concrete function barrier per operator so `_realify_if_exact` and `_local_op_projection`
 # never union-split `@tensor`/`@plansor` accumulation.
 function _accumulate_local_projection!(
-        ϕ_locs, Js, qp::MPSKit.FiniteQP, Φs::AbstractVector, loc_ev::Number,
+        ϕ_locs, Js, has_J::AbstractVector{Bool}, qp::MPSKit.FiniteQP, Φs::AbstractVector, loc_ev::Number,
         s::Int, e::Int, amp::TC, gs::MPSKit.AbstractFiniteMPS, ::Type{TC}, backend, istriv::Bool
     ) where {TC <: Number}
     if TC <: Real && scalartype(eltype(Φs)) <: Complex
@@ -169,14 +169,19 @@ function _accumulate_local_projection!(
         if ℓ == e
             J = _contract_left_env(qp.left_gs.AL[ℓ], Φ, backend)
             J_scaled = scale!!(_ensure_gpu_eltype(J, TC), amp)
-            Js[ℓ] = isnothing(Js[ℓ]) ? J_scaled : add!!(Js[ℓ], J_scaled)
+            if has_J[ℓ]
+                Js[ℓ] = add!!(Js[ℓ], J_scaled)
+            else
+                Js[ℓ] = J_scaled
+                has_J[ℓ] = true
+            end
         end
     end
     return ev
 end
 
 function _project_tangent_step!(
-        ϕ_locs, Js, qp::MPSKit.FiniteQP, op, s::Int, amp::TC,
+        ϕ_locs, Js, has_J::AbstractVector{Bool}, qp::MPSKit.FiniteQP, op, s::Int, amp::TC,
         gs::MPSKit.AbstractFiniteMPS, ::Type{TC}, backend, istriv::Bool
     ) where {TC <: Number}
     Ws = local_mpo(op)
@@ -184,7 +189,7 @@ function _project_tangent_step!(
     e = s + length(Ws) - 1
     e <= L || throw(ArgumentError("operator at site $s acts on $(length(Ws)) sites and exceeds the chain of length $L"))
     Φs, loc_ev = _local_op_projection(Ws, gs, s, qp.left_gs)
-    return _accumulate_local_projection!(ϕ_locs, Js, qp, Φs, loc_ev, s, e, amp, gs, TC, backend, istriv)
+    return _accumulate_local_projection!(ϕ_locs, Js, has_J, qp, Φs, loc_ev, s, e, amp, gs, TC, backend, istriv)
 end
 
 function _project_tangent!(
@@ -197,30 +202,39 @@ function _project_tangent!(
     backend = _effective_backend(MPSKit.Defaults.backend(), qp)
     ϕ_locs = [_zero_util_tensor(qp, gs, ℓ, TC) for ℓ in 1:L]
     J_type = eltype(qp.Xs)
-    Js = Vector{Union{Nothing, J_type}}(nothing, L)
+    Js = Vector{J_type}(undef, L)
+    has_J = falses(L)
     expval = zero(TC)
 
     for s in 1:n_ops
         op = ops[s]
         (isnothing(op) || iszero(amps[s])) && continue
         op_clean = TC <: Real ? _realify_if_exact(op) : op
-        ev_s = _project_tangent_step!(ϕ_locs, Js, qp, op_clean, s, amps[s], gs, TC, backend, istriv)
+        ev_s = _project_tangent_step!(ϕ_locs, Js, has_J, qp, op_clean, s, amps[s], gs, TC, backend, istriv)
         isnothing(ev_s) && return nothing
         expval += ev_s
     end
 
-    Z::Union{Nothing, J_type} = nothing
-    for ℓ in 1:L
-        ϕ_tot = copy(ϕ_locs[ℓ])
-        Z_next::Union{Nothing, J_type} = Js[ℓ]
-        if !isnothing(Z)
-            ϕ_prop = _propagate_right(Z, gs.AR[ℓ], backend)
-            ϕ_tot = add!!(ϕ_tot, ϕ_prop)
-            Z_prop = _contract_left_env(qp.left_gs.AL[ℓ], ϕ_prop, backend)
-            Z_next = isnothing(Z_next) ? Z_prop : add!!(Z_next, Z_prop)
+    ℓ0 = findfirst(has_J)
+    if isnothing(ℓ0)
+        for ℓ in 1:L
+            _set_qp_from_4leg!(qp, ℓ, ϕ_locs[ℓ], backend)
         end
-        _set_qp_from_4leg!(qp, ℓ, ϕ_tot, backend)
-        Z = Z_next
+    else
+        for ℓ in 1:(ℓ0 - 1)
+            _set_qp_from_4leg!(qp, ℓ, ϕ_locs[ℓ], backend)
+        end
+        _set_qp_from_4leg!(qp, ℓ0, ϕ_locs[ℓ0], backend)
+        Z = Js[ℓ0]
+        for ℓ in (ℓ0 + 1):L
+            ϕ_prop = _propagate_right(Z, gs.AR[ℓ], backend)
+            ϕ_tot = add!!(ϕ_locs[ℓ], ϕ_prop)
+            _set_qp_from_4leg!(qp, ℓ, ϕ_tot, backend)
+            if ℓ < L
+                Z_prop = _contract_left_env(qp.left_gs.AL[ℓ], ϕ_prop, backend)
+                Z = has_J[ℓ] ? add!!(Js[ℓ], Z_prop) : Z_prop
+            end
+        end
     end
 
     return qp, expval
@@ -389,6 +403,31 @@ function _check_finite_momentum(k::Real, L::Int)
     return nothing
 end
 
+function _project_mpo_tangent!(
+        qp::MPSKit.LeftGaugedQP, O_env, gs_env::MPSKit.AbstractFiniteMPS,
+        left_gs_env::MPSKit.AbstractFiniteMPS, mpo_envs, backend, ::Type{TR}
+    ) where {TR <: Real}
+    is_real_qp = scalartype(qp) <: Real
+    for ℓ in 1:length(gs_env)
+        H_ac = MPSKit.AC_hamiltonian(ℓ, gs_env, O_env, left_gs_env, mpo_envs)
+        ϕ = H_ac(gs_env.AC[ℓ])
+        is_real_qp && scalartype(ϕ) <: Complex && return nothing
+        _set_qp_from_3leg!(qp, ℓ, ϕ, backend)
+    end
+    T_qp = scalartype(qp)
+    expval = if MPSKit.istrivial(qp)
+        ev = MPSKit.expectation_value(gs_env, O_env, mpo_envs)
+        T_qp <: Real ? T_qp(real(ev)) : T_qp(ev)
+    else
+        zero(T_qp)
+    end
+    b0 = TR(_qp_norm(qp))
+    if b0 > 0
+        rmul!(qp, inv(b0))
+    end
+    return qp, b0, expval
+end
+
 """
     project_tangent(O::Union{MPSKit.FiniteMPO, MPSKit.FiniteMPOHamiltonian}, gs::MPSKit.AbstractFiniteMPS; left_gs=gs, sector=one(sectortype(gs)), envs=nothing, kwargs...)
 
@@ -412,33 +451,12 @@ function project_tangent(
     end
     O_env = (need_complex_envs && scalartype(O) <: Real) ? complex(O) : O
     mpo_envs = isnothing(envs) ? MPSKit.environments(left_gs_env, O_env, gs_env) : envs
-    qp = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = something(sector, one(sectortype(gs))))
+    qp0 = MPSKit.LeftGaugedQP(zero, left_gs, gs; sector = something(sector, one(sectortype(gs))))
+    qp = (need_complex_envs && scalartype(qp0) <: Real) ? zerovector(qp0, complex(TR)) : qp0
     backend = _effective_backend(MPSKit.Defaults.backend(), qp)
-    for ℓ in 1:length(gs)
-        H_ac = MPSKit.AC_hamiltonian(ℓ, gs_env, O_env, left_gs_env, mpo_envs)
-        ϕ = H_ac(gs_env.AC[ℓ])
-        if scalartype(ϕ) <: Complex && scalartype(qp) <: Real
-            TC = complex(TR)
-            qp_c = zerovector(qp, TC)
-            for j in 1:(ℓ - 1)
-                VectorInterface.scale!(qp_c.Xs[j], _ensure_gpu_eltype(qp.Xs[j], TC), one(TC))
-            end
-            qp = qp_c
-        end
-        _set_qp_from_3leg!(qp, ℓ, ϕ, backend)
-    end
-    T_qp = scalartype(qp)
-    expval = if MPSKit.istrivial(qp)
-        ev = MPSKit.expectation_value(gs_env, O_env, mpo_envs)
-        T_qp <: Real ? T_qp(real(ev)) : T_qp(ev)
-    else
-        zero(T_qp)
-    end
-    b0 = TR(_qp_norm(qp))
-    if b0 > 0
-        rmul!(qp, inv(b0))
-    end
-    return qp, b0, expval
+    res = _project_mpo_tangent!(qp, O_env, gs_env, left_gs_env, mpo_envs, backend, TR)
+    isnothing(res) && return _project_mpo_tangent!(zerovector(qp0, complex(TR)), O_env, gs_env, left_gs_env, mpo_envs, backend, TR)
+    return res
 end
 
 """
