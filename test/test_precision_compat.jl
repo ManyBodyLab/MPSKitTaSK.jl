@@ -1,5 +1,6 @@
 using Test
 using KrylovKit: KrylovKit
+using VectorInterface: add, scale, zerovector
 include("setup_models.jl")
 
 function finite_heisenberg_f32(symmetry; L = 6)
@@ -205,6 +206,16 @@ end
         @test eltype(Ws_sz_matched) <: TensorMap{Float32}
         Ws_sy_matched = MPSKitTaSK._match_storage_vec(local_mpo(Sy_c64), ref_f32)
         @test eltype(Ws_sy_matched) <: TensorMap{ComplexF32}
+
+        # CPU arrays and SubArray views are recognized as host arrays and stay on host
+        buf = copy(W_sz.data)
+        @test MPSKitTaSK._is_host_array(buf)
+        @test MPSKitTaSK._is_host_array(view(buf, :))
+        @test MPSKitTaSK._is_host_array(view(view(buf, :), 1:2))
+        @test MPSKitTaSK._ensure_gpu_eltype(W_sz, Float32) === W_sz
+        W_conv = MPSKitTaSK._convert_storage(W_sz, ref_f32, Float32)
+        @test W_conv.data isa Vector{Float32}
+        @test scalartype(W_conv) === Float32
     end
 
     @testset "Real Float32 stays real for real ops and k ∈ {0, π}" begin
@@ -212,27 +223,44 @@ end
         @test scalartype(qp_site) === Float32
         @test b0_site isa Float32
         @test ev_site isa Float32
+        @test b0_site^2 ≈ 0.25f0 atol = 1.0f-3
+        @test abs(ev_site) < 1.0f-3
 
         qp_k0, b0_k0, ev_k0 = project_tangent(Sz_c64, gs_f32, 0.0)
         @test scalartype(qp_k0) === Float32
         @test b0_k0 isa Float32
         @test ev_k0 isa Float32
+        @test b0_k0 < 1.0f-3
 
         qp_kpi, b0_kpi, ev_kpi = project_tangent(Sz_c64, gs_f32, π)
         @test scalartype(qp_kpi) === Float32
         @test b0_kpi isa Float32
         @test ev_kpi isa Float32
+        @test b0_kpi > 0.1f0
 
         qp_d, b0_d, ev_d = project_tangent(D_c64, 3, gs_f32)
         @test scalartype(qp_d) === Float32
         @test b0_d isa Float32
         @test ev_d isa Float32
+        @test ev_d ≈ real(expectation_value(gs_f32, (3, 4) => D_c64)) atol = 1.0f-4
 
         qp_mpo, b0_mpo, ev_mpo = project_tangent(H_f32, gs_f32)
         @test scalartype(qp_mpo) === Float32
         @test b0_mpo isa Float32
         @test ev_mpo isa Float32
         @test b0_mpo < 1.0f-3
+        @test ev_mpo ≈ real(expectation_value(gs_f32, H_f32)) atol = 1.0f-4
+
+        # Zero-norm task_time_evolve always returns complex QP of matching precision
+        qp_zero_f32 = MPSKit.LeftGaugedQP(zero, gs_f32, gs_f32; sector = one(Trivial))
+        res_zero_f32 = task_lanczos(H_f32, qp_zero_f32, alg32; envs = envs_f32)
+        @test isempty(res_zero_f32.energies)
+        ϕt_zero_f32 = task_time_evolve(res_zero_f32, 0.5)
+        @test scalartype(ϕt_zero_f32) === ComplexF32
+        @test norm(ϕt_zero_f32) == 0.0f0
+        ϕt_zero_f32_scaled = task_time_evolve(res_zero_f32, 0.5; scale_by_b0 = true)
+        @test scalartype(ϕt_zero_f32_scaled) === ComplexF32
+        @test norm(ϕt_zero_f32_scaled) == 0.0f0
 
         # Real time evolution from real Float32 QP promotes cleanly to ComplexF32 without InexactError
         res_real = task_spectrum(H_f32, Sz_c64, gs_f32, π, alg32; envs = envs_f32)
@@ -256,6 +284,7 @@ end
         @test C_tdvp ≈ evaluate_correlator(res_real, Float32.(ts)) atol = 1.0e-3
 
         @test tangent_variance_2site(H_f32, qp_kpi; envs = envs_f32) === 0.0f0
+        @test tangent_variance_2site(H_f32, qp_kpi) === 0.0f0
     end
 
     @testset "Real Float32 promotes to ComplexF32 for complex k, amplitudes, or ops" begin
@@ -265,18 +294,37 @@ end
         @test b0_k isa Float32
         @test ev_k isa ComplexF32
 
-        # Complex amplitudes
+        # Complex amplitudes and linearity check against single-site real projections
         amps = ComplexF64[0.5, 0.0, -0.5im, 0.0, 0.25, 0.0]
         qp_amps, b0_amps, ev_amps = project_tangent(Sz_c64, gs_f32; amplitudes = amps)
         @test scalartype(qp_amps) === ComplexF32
         @test b0_amps isa Float32
         @test ev_amps isa ComplexF32
+        ref_amps = nothing
+        for s in findall(!iszero, amps)
+            qp_s, b0_s, = project_tangent(Sz_c64, s, gs_f32)
+            term = scale(MPSKitTaSK._promote_qp_complex(qp_s), ComplexF32(amps[s]) * b0_s)
+            ref_amps = isnothing(ref_amps) ? term : add(ref_amps, term)
+        end
+        @test norm(scale(qp_amps, b0_amps) - ref_amps) < 1.0f-4
 
         # Complex operator (σʸ) at real site / real momentum
         qp_sy, b0_sy, ev_sy = project_tangent(Sy_c64, 3, gs_f32)
         @test scalartype(qp_sy) === ComplexF32
         @test b0_sy isa Float32
         @test ev_sy isa ComplexF32
+        @test b0_sy^2 ≈ 0.25f0 atol = 1.0f-3
+
+        # Multi-site LocalMPO with cancelling complex bond phases matches real dimer projection
+        Ws_d = local_mpo(D_c64)
+        phase = cis(0.7)
+        D_phased = LocalMPO([scale(Ws_d[1], phase), scale(Ws_d[2], conj(phase))])
+        qp_d_ref, b0_d_ref, ev_d_ref = project_tangent(D_c64, 3, gs_f32)
+        qp_d_ph, b0_d_ph, ev_d_ph = project_tangent(D_phased, 3, gs_f32)
+        @test scalartype(qp_d_ph) === ComplexF32
+        @test b0_d_ph ≈ b0_d_ref rtol = 1.0f-4
+        @test ev_d_ph ≈ ComplexF32(ev_d_ref) atol = 1.0f-4
+        @test norm(scale(qp_d_ph, b0_d_ph) - scale(MPSKitTaSK._promote_qp_complex(qp_d_ref), b0_d_ref)) < 1.0f-4
 
         # Complex-typed FiniteMPOHamiltonian and genuinely complex FiniteMPO on real Float32 gs
         H_c64 = heisenberg_XXX(ComplexF64, Trivial, FiniteChain(L); spin = 1 // 2)
@@ -284,6 +332,19 @@ end
         @test scalartype(qp_Hc) === ComplexF32
         @test b0_Hc isa Float32
         @test b0_Hc < 1.0f-3
+
+        # Explicit complex envs supplied for real Float32 gs
+        envs_Hc = MPSKit.environments(complex(gs_f32), H_c64, complex(gs_f32))
+        qp_Hc_e, b0_Hc_e, ev_Hc_e = project_tangent(H_c64, gs_f32; envs = envs_Hc)
+        @test scalartype(qp_Hc_e) === ComplexF32
+        @test b0_Hc_e < 1.0f-3
+        @test ev_Hc_e ≈ ComplexF32(expectation_value(gs_f32, H_f32)) atol = 1.0f-4
+
+        envs_Hr_c = MPSKit.environments(complex(gs_f32), complex(H_f32), complex(gs_f32))
+        qp_Hr_ce, b0_Hr_ce, ev_Hr_ce = project_tangent(H_f32, gs_f32; envs = envs_Hr_c)
+        @test scalartype(qp_Hr_ce) === ComplexF32
+        @test b0_Hr_ce < 1.0f-3
+        @test ev_Hr_ce ≈ ComplexF32(expectation_value(gs_f32, H_f32)) atol = 1.0f-4
 
         MPO_sy = MPSKit.FiniteMPO(fill(first(local_mpo(Sy_c64)), L))
         qp_mpo_c, b0_mpo_c, _ = project_tangent(MPO_sy, gs_f32)
@@ -294,6 +355,28 @@ end
         qp_in = MPSKit.LeftGaugedQP(zero, gs_f32, gs_f32; sector = one(Trivial))
         qp_out, _ = project_tangent!(qp_in, fill(Sz_c64, L), gs_f32; amplitudes = amps)
         @test scalartype(qp_out) === ComplexF32
+
+        # Direct project_tangent! on an already-complex LeftGaugedQP with real gs/ops/amplitudes mutates in-place
+        gs_rand_f32 = FiniteMPS(rand, Float32, L, physicalspace(H_f32, 1), ℂ^4)
+        normalize!(gs_rand_f32)
+        qp_complex = zerovector(MPSKit.LeftGaugedQP(zero, gs_rand_f32, gs_rand_f32; sector = one(Trivial)), ComplexF32)
+        qp_mut, ev_mut = project_tangent!(qp_complex, fill(Sz_c64, L), gs_rand_f32)
+        @test qp_mut === qp_complex
+        @test scalartype(qp_mut) === ComplexF32
+        @test norm(qp_mut) > 1.0f-3
+        @test ev_mut isa ComplexF32
+        qp_ref_r, b0_ref_r, ev_ref_r = project_tangent(fill(Sz_c64, L), gs_rand_f32)
+        @test norm(qp_mut) ≈ b0_ref_r rtol = 1.0f-4
+        @test ev_mut ≈ ComplexF32(ev_ref_r) atol = 1.0f-4
+
+        # Same with explicit real amplitudes on gs_f32
+        amps_real = Float32[isodd(j) ? 1.0f0 : -1.0f0 for j in 1:L]
+        qp_complex_stag = zerovector(MPSKit.LeftGaugedQP(zero, gs_f32, gs_f32; sector = one(Trivial)), ComplexF32)
+        qp_mut_stag, ev_mut_stag = project_tangent!(qp_complex_stag, fill(Sz_c64, L), gs_f32; amplitudes = amps_real)
+        @test qp_mut_stag === qp_complex_stag
+        @test scalartype(qp_mut_stag) === ComplexF32
+        @test norm(qp_mut_stag) > 1.0f-2
+        @test ev_mut_stag isa ComplexF32
 
         # End-to-end TaSK + TDVP + time_evolve on real Float32 gs with complex momentum
         res_k = task_spectrum(H_f32, Sz_c64, gs_f32, k_complex, alg32; envs = envs_f32)
@@ -309,17 +392,114 @@ end
         @test C_tdvp_k ≈ evaluate_correlator(res_k, Float32.(ts)) atol = 1.0e-3
     end
 
+    @testset "Real Float32 SU2Irrep and FermionParity" begin
+        # SU2Irrep real Float32 normalized singlet state with spin-1 LocalMPO and 2-site dimer
+        H_su2_f32 = heisenberg_XXX(Float32, SU2Irrep, FiniteChain(L); spin = 1 // 2)
+        gs_su2_f32 = FiniteMPS(rand, Float32, L, physicalspace(H_su2_f32, 1), finite_max_virtualspace(SU2Irrep))
+        normalize!(gs_su2_f32)
+        envs_su2_f32 = MPSKit.environments(gs_su2_f32, H_su2_f32, gs_su2_f32)
+        S_su2_c64 = spin_vector_operator(ComplexF64, SU2Irrep; spin = 1 // 2)
+        D_su2_c64 = spin_exchange_operator(ComplexF64, SU2Irrep; spin = 1 // 2)
+
+        qp_su2_3, b0_su2_3, ev_su2_3 = project_tangent(S_su2_c64, 3, gs_su2_f32)
+        @test scalartype(qp_su2_3) === Float32
+        @test b0_su2_3^2 ≈ 0.75f0 atol = 1.0f-3
+        @test ev_su2_3 === 0.0f0
+
+        qp_su2_d, b0_su2_d, ev_su2_d = project_tangent(D_su2_c64, 3, gs_su2_f32)
+        @test scalartype(qp_su2_d) === Float32
+        @test ev_su2_d ≈ real(expectation_value(gs_su2_f32, (3, 4) => D_su2_c64)) atol = 1.0f-4
+
+        qp_su2_k, b0_su2_k, _ = project_tangent(S_su2_c64, gs_su2_f32, k_complex)
+        @test scalartype(qp_su2_k) === ComplexF32
+        @test b0_su2_k > 0.1f0
+        res_su2_k = task_spectrum(H_su2_f32, S_su2_c64, gs_su2_f32, k_complex, alg32; envs = envs_su2_f32)
+        @test scalartype(res_su2_k.phi0) === ComplexF32
+        @test scalartype(task_time_evolve(res_su2_k, 0.5)) === ComplexF32
+        @test tangent_variance_2site(H_su2_f32, qp_su2_k) === 0.0f0
+
+        # FermionParity real Float32 (2-site odd-bond c⁺c⁻ + 1-site odd-parity charged c⁺)
+        L_f = 4
+        n_op = c_number(ComplexF64)
+        P_f = space(n_op, 1)
+        @test sectortype(P_f) === FermionParity
+        hop_c64 = c_plusmin(ComplexF64)
+        gs_ferm_f32 = FiniteMPS(rand, Float32, L_f, P_f, Vect[FermionParity](0 => 8, 1 => 8))
+        normalize!(gs_ferm_f32)
+        qp_f2, b0_f2, ev_f2 = project_tangent(hop_c64, 2, gs_ferm_f32)
+        @test scalartype(qp_f2) === Float32
+        @test ev_f2 ≈ real(expectation_value(gs_ferm_f32, (2, 3) => hop_c64)) atol = 1.0f-4
+        @test b0_f2^2 ≈ real(expectation_value(gs_ferm_f32, (2, 3) => hop_c64' * hop_c64)) - abs2(ev_f2) atol = 1.0f-4
+
+        qp_fk, b0_fk, _ = project_tangent(hop_c64, gs_ferm_f32, 2π / L_f)
+        @test scalartype(qp_fk) === ComplexF32
+        @test b0_fk > 0.0f0
+
+        Wp = insertleftunit(c_plus(ComplexF64), 1)
+        qp_cp, b_cp, ev_cp = project_tangent(LocalMPO([Wp]), 2, gs_ferm_f32)
+        @test scalartype(qp_cp) === Float32
+        @test b_cp^2 ≈ 1.0f0 - real(expectation_value(gs_ferm_f32, 2 => n_op)) atol = 1.0f-4
+        @test ev_cp === 0.0f0
+    end
+
+    @testset "truncated Float32 real & promoted tangent_variance_2site" begin
+        L_v = 8
+        H_v32 = heisenberg_XXX(Float32, SU2Irrep, FiniteChain(L_v); spin = 1 // 2)
+        Vs_v = [isodd(b) ? SU2Space(1 // 2 => 2) : SU2Space(0 => 2, 1 => 1) for b in 1:(L_v - 1)]
+        ψ0_v = FiniteMPS(rand, Float32, fill(SU2Space(1 // 2 => 1), L_v), Vs_v)
+        alg_v = DMRG(;
+            maxiter = 30, tol = 1.0e-5, verbosity = 0,
+            alg_eigsolve = MPSKit.Defaults.alg_eigsolve(; tol = 1.0e-5, dynamic_tols = false),
+        )
+        gs_v32, envs_v32, = find_groundstate(ψ0_v, H_v32, alg_v)
+        S_v32 = spin_vector_operator(Float32, SU2Irrep)
+        H_vc32 = complex(H_v32)
+        gs_vc32 = complex(gs_v32)
+        envs_vc32 = MPSKit.environments(gs_vc32, H_vc32, gs_vc32)
+
+        for k_v in (Float64(π), 2π / L_v)
+            qp_v, = project_tangent(S_v32, gs_v32, k_v)
+            @test k_v == Float64(π) ? (scalartype(qp_v) === Float32) : (scalartype(qp_v) === ComplexF32)
+            v_real_gs = tangent_variance_2site(H_v32, qp_v; envs = envs_v32)
+            @test v_real_gs isa Float32
+            @test v_real_gs > 1.0f-6
+            @test v_real_gs < Float32((L_v * 1.0)^2)
+            qp_vc, = project_tangent(S_v32, gs_vc32, k_v)
+            v_complex_gs = tangent_variance_2site(H_vc32, qp_vc; envs = envs_vc32)
+            @test isapprox(v_real_gs, v_complex_gs; rtol = 1.0e-3)
+        end
+    end
+
     @testset "Real Float64 FiniteMPS promotes to ComplexF64 cleanly" begin
         H_f64 = heisenberg_XXX(Float64, Trivial, FiniteChain(L); spin = 1 // 2)
         gs_f64 = FiniteMPS(rand, Float64, L, physicalspace(H_f64, 1), ℂ^8)
         normalize!(gs_f64)
         envs_f64 = MPSKit.environments(gs_f64, H_f64, gs_f64)
-        qp_r64, b0_r64, _ = project_tangent(Sz_c64, gs_f64, π)
+        qp_r64, b0_r64, ev_r64 = project_tangent(Sz_c64, gs_f64, π)
         @test scalartype(qp_r64) === Float64
+        @test b0_r64 > 0.0
+        qp_s64, b0_s64, ev_s64 = project_tangent(Sz_c64, 3, gs_f64)
+        @test scalartype(qp_s64) === Float64
+        @test ev_s64 ≈ real(expectation_value(gs_f64, 3 => Sz_c64)) atol = 1.0e-12
+        @test b0_s64^2 ≈ real(expectation_value(gs_f64, 3 => Sz_c64' * Sz_c64)) - abs2(ev_s64) atol = 1.0e-12
+
         qp_c64, b0_c64, _ = project_tangent(Sz_c64, gs_f64, k_complex)
         @test scalartype(qp_c64) === ComplexF64
+        ref_k64 = nothing
+        for s in 1:L
+            qp_s, b0_s, = project_tangent(Sz_c64, s, gs_f64)
+            term = scale(MPSKitTaSK._promote_qp_complex(qp_s), (cis(k_complex * s) / sqrt(L)) * b0_s)
+            ref_k64 = isnothing(ref_k64) ? term : add(ref_k64, term)
+        end
+        @test norm(scale(qp_c64, b0_c64) - ref_k64) < 1.0e-10
+
         qp_sy64, _, _ = project_tangent(Sy_c64, 3, gs_f64)
         @test scalartype(qp_sy64) === ComplexF64
+
+        qp_zero_f64 = MPSKit.LeftGaugedQP(zero, gs_f64, gs_f64; sector = one(Trivial))
+        res_zero_f64 = task_lanczos(H_f64, qp_zero_f64, TaSK(; krylovdim = 20, verbosity = 0); envs = envs_f64)
+        @test isempty(res_zero_f64.energies)
+        @test scalartype(task_time_evolve(res_zero_f64, 0.5)) === ComplexF64
 
         res_r64 = task_spectrum(H_f64, Sz_c64, gs_f64, π, TaSK(; krylovdim = 20, verbosity = 0); envs = envs_f64)
         @test scalartype(task_time_evolve(res_r64, 0.5)) === ComplexF64

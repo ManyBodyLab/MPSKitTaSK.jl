@@ -23,6 +23,15 @@ The left virtual leg of `W_1` must be trivial. The right virtual leg of `W_N` is
 the operator: trivial for symmetric operators, and carrying the excitation sector for charged ones
 (e.g. the spin-1 leg of [`spin_vector_operator`](@ref)).
 """
+function local_mpo(O::TensorMap{T, S, N, N}) where {T, S, N}
+    if N <= 1 || _is_host_array(O.data)
+        return MPSKit.decompose_localmpo(MPSKit.add_util_leg(O))
+    end
+    # Decompose small multi-site operators on host to avoid GPU SVD/gaugefix kernel compilation overhead.
+    O_host = TensorMap{T}(Array(O.data), space(O))
+    Ws_host = MPSKit.decompose_localmpo(MPSKit.add_util_leg(O_host))
+    return map(W -> _convert_storage(W, O, scalartype(W)), Ws_host)
+end
 local_mpo(O::AbstractTensorMap{<:Any, S, N, N}) where {S, N} =
     MPSKit.decompose_localmpo(MPSKit.add_util_leg(O))
 local_mpo(O::LocalMPO) = O.Ws
@@ -74,7 +83,8 @@ function _excitation_sector(Ws::AbstractVector{<:MPSKit.MPOTensor})
         throw(ArgumentError("the auxiliary leg of a local operator must carry a single sector with multiplicity 1, got $V"))
     return only(secs)
 end
-_excitation_sector(O::Union{AbstractTensorMap, LocalMPO}) = _excitation_sector(local_mpo(O))
+_excitation_sector(O::AbstractTensorMap) = one(sectortype(O))
+_excitation_sector(O::LocalMPO) = _excitation_sector(O.Ws)
 
 # left environment carrying the trivial left virtual leg of a local MPO
 _left_unit_env(gs, site::Int, W::MPSKit.MPOTensor) =
@@ -124,6 +134,13 @@ function _local_op_projection(Ws::AbstractVector, gs, s::Int, left_gs = gs)
     ref = As[1]
     backend = _effective_backend(MPSKit.Defaults.backend(), ref)
     Ws_dev = _match_storage_vec(Ws, ref)
+    return _local_op_projection_dev(Ws_dev, As, gs, left_gs, s, backend)
+end
+
+# Concrete function barrier after `_match_storage_vec` so real/complex `Ws_dev` never union-splits contractions.
+function _local_op_projection_dev(Ws_dev::AbstractVector, As::AbstractVector, gs, left_gs, s::Int, backend)
+    N = length(Ws_dev)
+    sites = s:(s + N - 1)
 
     # right environments R[x m; u y] of the sites right of i, open in the auxiliary leg u
     Vu = space(Ws_dev[N], 4)'

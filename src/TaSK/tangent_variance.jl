@@ -1,12 +1,12 @@
 """
-    tangent_variance_2site(H, phi::MPSKit.QP, lenvs = ..., renvs = ...; envs = nothing, alg_environments = MPSKit.Defaults.alg_environments())
+    tangent_variance_2site(H, phi::MPSKit.QP, lenvs = nothing, renvs = nothing; envs = nothing, alg_environments = MPSKit.Defaults.alg_environments())
 
 Compute the 2-site tangent-space leakage variance σ^{2⊥} = || P^{2⊥}_{ψ_g} H |Φ⟩ ||^2 (Eq. S18 of arXiv:2510.07279v1).
 """
 function tangent_variance_2site(
         H, phi::MPSKit.QP,
-        lenvs = MPSKit.environments(phi.left_gs, H, phi.left_gs),
-        renvs = MPSKit.istopological(phi) ? MPSKit.environments(phi.right_gs, H, phi.right_gs) : lenvs;
+        lenvs = nothing,
+        renvs = nothing;
         envs = nothing,
         alg_environments = MPSKit.Defaults.alg_environments()
     )

@@ -19,9 +19,7 @@ function task_time_evolve(res::TaSKResult, t::Real; scale_by_b0::Bool = false)
     ref = res.basis[1]
     TR = real(scalartype(ref))
     if isempty(res.energies)
-        phi_t = copy(ref)
-        rmul!(phi_t, scale_by_b0 ? res.b0 : zero(TR))
-        return phi_t
+        return zerovector(ref, complex(scalartype(ref)))
     end
     m = length(res.basis)
     F = eigen(res.T_kr)
@@ -46,7 +44,7 @@ function task_time_evolve(res::TaSKResult, t::Real; scale_by_b0::Bool = false)
             b_j = res.basis[j]
             if scalartype(b_j) !== TC
                 t_b = _ref_tensor(b_j)
-                if !isnothing(t_b) && !(t_b.data isa Array)
+                if !isnothing(t_b) && !_is_host_array(t_b.data)
                     b_j = _promote_qp_complex(b_j)
                 end
             end
@@ -60,22 +58,31 @@ function task_time_evolve(
         H, phi0::MPSKit.QP, t::Real, alg::TaSK = TaSK();
         gs_envs = nothing,
         envs = gs_envs,
-        lenvs = isnothing(envs) ? MPSKit.environments(phi0.left_gs, H, phi0.left_gs) : envs,
-        renvs = !MPSKit.istopological(phi0) ? lenvs : MPSKit.environments(phi0.right_gs, H, phi0.right_gs),
+        lenvs = nothing,
+        renvs = nothing,
         scale_by_b0::Bool = true
     )
-    res = task_lanczos(H, phi0, alg, lenvs, renvs; b0 = 1.0, store_basis = true)
+    lenvs_eff = isnothing(lenvs) ? envs : lenvs
+    res = task_lanczos(H, phi0, alg, lenvs_eff, renvs; b0 = 1.0, store_basis = true)
     return task_time_evolve(res, t; scale_by_b0 = scale_by_b0)
 end
 
 function MPSKit.timestep(
         phi::MPSKit.QP, H, t, dt, alg::TaSK, envs = nothing;
         gs_envs = nothing,
-        lenvs = !isnothing(envs) ? envs : (!isnothing(gs_envs) ? gs_envs : MPSKit.environments(phi.left_gs, H, phi.left_gs)),
-        renvs = !MPSKit.istopological(phi) ? lenvs : MPSKit.environments(phi.right_gs, H, phi.right_gs)
+        lenvs = nothing,
+        renvs = nothing
     )
-    phi_next = task_time_evolve(H, phi, dt, alg; lenvs = lenvs, renvs = renvs, scale_by_b0 = true)
-    return phi_next, lenvs
+    lenvs_in = !isnothing(lenvs) ? lenvs : (!isnothing(envs) ? envs : gs_envs)
+    H_eff, phi_eff, lenvs_eff, renvs_eff = _gpu_uniform_complex(H, phi, lenvs_in, renvs)
+    if isnothing(lenvs_eff)
+        lenvs_eff = MPSKit.environments(phi_eff.left_gs, H_eff, phi_eff.left_gs)
+    end
+    if isnothing(renvs_eff)
+        renvs_eff = !MPSKit.istopological(phi_eff) ? lenvs_eff : MPSKit.environments(phi_eff.right_gs, H_eff, phi_eff.right_gs)
+    end
+    phi_next = task_time_evolve(H_eff, phi_eff, dt, alg; lenvs = lenvs_eff, renvs = renvs_eff, scale_by_b0 = true)
+    return phi_next, lenvs_eff
 end
 
 # NOTE: type piracy (MPSKit function and types); this TDVP step of a quasiparticle state
