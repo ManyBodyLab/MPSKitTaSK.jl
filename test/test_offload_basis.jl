@@ -62,26 +62,42 @@ end
 
 TensorKit.similarstoragetype(::Type{<:_MockDeviceVector}, ::Type{S}) where {S <: Number} = _MockDeviceVector{S}
 
+_mock_tm_type(::Type{<:TensorMap{T, S, N₁, N₂}}) where {T, S, N₁, N₂} = TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}
 function _to_mock_device(t::TensorMap{T}) where {T}
     return TensorMap{T}(_MockDeviceVector{T}(copy(t.data)), space(t))
 end
+_to_mock_device(::Missing) = missing
+function _to_mock_device(mps::MPSKit.FiniteMPS{A, B}) where {A, B}
+    TA = _mock_tm_type(A)
+    TB = _mock_tm_type(B)
+    ALs = map!(_to_mock_device, Vector{Union{Missing, TA}}(undef, length(mps.ALs)), mps.ALs)
+    ARs = map!(_to_mock_device, Vector{Union{Missing, TA}}(undef, length(mps.ARs)), mps.ARs)
+    ACs = map!(_to_mock_device, Vector{Union{Missing, TA}}(undef, length(mps.ACs)), mps.ACs)
+    Cs = map!(_to_mock_device, Vector{Union{Missing, TB}}(undef, length(mps.Cs)), mps.Cs)
+    return MPSKit.FiniteMPS{TA, TB}(ALs, ARs, ACs, Cs)
+end
 function _to_mock_device(qp::MPSKit.LeftGaugedQP)
-    return MPSKit.LeftGaugedQP(qp.left_gs, qp.right_gs, qp.VLs, map(_to_mock_device, qp.Xs), qp.momentum)
+    lgs_d = _to_mock_device(qp.left_gs)
+    rgs_d = qp.right_gs === qp.left_gs ? lgs_d : _to_mock_device(qp.right_gs)
+    return MPSKit.LeftGaugedQP(lgs_d, rgs_d, map(_to_mock_device, qp.VLs), map(_to_mock_device, qp.Xs), qp.momentum)
 end
 function _to_mock_device(qp::MPSKit.RightGaugedQP)
-    return MPSKit.RightGaugedQP(qp.left_gs, qp.right_gs, map(_to_mock_device, qp.Xs), qp.VRs, qp.momentum)
+    lgs_d = _to_mock_device(qp.left_gs)
+    rgs_d = qp.right_gs === qp.left_gs ? lgs_d : _to_mock_device(qp.right_gs)
+    return MPSKit.RightGaugedQP(lgs_d, rgs_d, map(_to_mock_device, qp.Xs), map(_to_mock_device, qp.VRs), qp.momentum)
 end
 
 struct _UnsupportedOrth <: KrylovKit.Orthogonalizer end
 
-struct _MockDeviceOp{O}
+struct _MockDeviceOp{O, Q}
     inner_op::O
+    host_template::Q
 end
-function (m::_MockDeviceOp)(x::MPSKit.QP)
-    # Run the real CPU excitation operator on host-copied Xs and return a mock-device QP.
-    host_qp = MPSKitTaSK._wrap_host_qp(x, [copy(t.data.data) for t in x.Xs])
+function (m::_MockDeviceOp)(x::MPSKit.LeftGaugedQP)
+    # Run the real CPU excitation operator on host-copied Xs and return a coherent mock-device QP.
+    host_qp = MPSKitTaSK._wrap_host_qp(m.host_template, [copy(t.data.data) for t in x.Xs])
     y_host = m.inner_op(host_qp)
-    return _to_mock_device(y_host)
+    return MPSKit.LeftGaugedQP(x.left_gs, x.right_gs, x.VLs, map(_to_mock_device, y_host.Xs), x.momentum)
 end
 
 function _assert_task_parity(res_a::TaSKResult, res_b::TaSKResult; atol = 1.0e-12)
@@ -305,7 +321,7 @@ end
             @test pole_moments(res_off, 2) ≈ pole_moments(res_ref, 2) rtol = 1.0f-4
         end
 
-        @testset "Validation errors (unsupported orth, non-Hermitian op)" begin
+        @testset "Validation errors, scale-invariant Hermiticity, and zero Core.Box" begin
             alg_bad = TaSK(; krylovdim = 5, orth = _UnsupportedOrth(), verbosity = 0)
             E = MPSKit.effective_excitation_renormalization_energy(H_su2, qp_su2, envs_su2, envs_su2)
             H_eff = MPSKit.EffectiveExcitationHamiltonian(H_su2, envs_su2, envs_su2, E)
@@ -316,6 +332,54 @@ end
             @test_throws ErrorException MPSKitTaSK._task_lanczos_offloaded(
                 non_herm_op, copy(qp_su2), TaSK(; krylovdim = 4, verbosity = 0), 1.0e-12, 1.0, 0.0im, false
             )
+
+            # Scale-invariant Hermiticity guard: large energy scales (1e16, 1e20), zero diagonal, and exact zero op.
+            n0_h = MPSKitTaSK._qp_norm(qp_su2)
+            phi_norm_h = rmul!(copy(qp_su2), inv(n0_h))
+            alg_sc = TaSK(; krylovdim = 6, verbosity = 0)
+            res_base = MPSKitTaSK._task_lanczos_offloaded(op, copy(phi_norm_h), alg_sc, alg_sc.tol, 1.0, 0.0im, false)
+            for s in (1.0e16, 1.0e20)
+                scaled_op = x -> s * op(x)
+                res_sc = MPSKitTaSK._task_lanczos_offloaded(
+                    scaled_op, copy(phi_norm_h), alg_sc, alg_sc.tol * s, 1.0, 0.0im, false
+                )
+                @test res_sc.energies ./ s ≈ res_base.energies rtol = 1.0e-11
+                @test res_sc.weights ≈ res_base.weights atol = 1.0e-11
+            end
+            # Zero diagonal (real(α) == 0) with huge off-diagonal scale 1e20 + tiny O(eps * 1e20) imaginary noise
+            α0 = real(inner(phi_norm_h, op(phi_norm_h)))
+            shifted_op = x -> 1.0e20 * (op(x) - α0 * x)
+            res_shift = MPSKitTaSK._task_lanczos_offloaded(
+                shifted_op, copy(phi_norm_h), alg_sc, alg_sc.tol * 1.0e20, 1.0, 0.0im, false
+            )
+            @test (res_shift.energies ./ 1.0e20) .+ α0 ≈ res_base.energies rtol = 1.0e-11
+            # Exact zero Hermitian operator (n == 0)
+            zero_op = x -> 0.0 * x
+            res_zop = MPSKitTaSK._task_lanczos_offloaded(zero_op, copy(phi_norm_h), alg_sc, alg_sc.tol, 1.0, 0.0im, false)
+            @test length(res_zop.energies) == 1 && res_zop.energies[1] == 0.0
+
+            # Zero Core.Box in _task_lanczos_offloaded and _run_lanczos_offloaded_loop!
+            ci_off = only(
+                code_typed(
+                    MPSKitTaSK._task_lanczos_offloaded,
+                    (typeof(op), typeof(phi_norm_h), typeof(alg_sc), Float64, Float64, ComplexF64, Bool),
+                )
+            )
+            @test !any(t -> t === Core.Box, ci_off.first.slottypes)
+            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_off.first.code)
+            ci_loop = only(
+                code_typed(
+                    MPSKitTaSK._run_lanczos_offloaded_loop!,
+                    (
+                        typeof(op), typeof(phi_norm_h), typeof(phi_norm_h), Float64,
+                        Vector{Float64}, Vector{Float64}, Vector{Vector{Vector{ComplexF64}}},
+                        Vector{ComplexF64}, typeof(alg_sc), Float64,
+                        MPSKitTaSK._MGSStyle, Bool, Bool,
+                    ),
+                )
+            )
+            @test !any(t -> t === Core.Box, ci_loop.first.slottypes)
+            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_loop.first.code)
         end
     end
 
@@ -327,22 +391,28 @@ end
         @test !MPSKitTaSK._is_host_array(first(qp_dev.Xs).data)
         @test !MPSKitTaSK._is_host_qp(qp_dev)
 
-        # Verify RightGaugedQP wrapping helper too
+        # Verify RightGaugedQP coherent host template + indexing
         rg_host = MPSKit.RightGaugedQP(zero, gs_su2, gs_su2; sector = first(sectors(MPSKit.auxiliaryspace(qp_su2))))
         for (dst, src) in zip(rg_host.Xs, qp_su2.Xs)
             dim(space(dst)) == dim(space(src)) && copyto!(dst.data, src.data)
         end
         rg_dev = _to_mock_device(rg_host)
         @test !MPSKitTaSK._is_host_qp(rg_dev)
-        rg_rewrapped = MPSKitTaSK._wrap_host_qp(rg_dev, MPSKitTaSK._offload_xs_to_host(rg_dev))
+        @test !MPSKitTaSK._is_host_array(first(rg_dev.VRs).data)
+        rg_tpl = MPSKitTaSK._to_host_template(rg_dev)
+        rg_rewrapped = MPSKitTaSK._wrap_host_qp(rg_tpl, MPSKitTaSK._offload_xs_to_host(rg_dev))
         @test rg_rewrapped isa MPSKit.RightGaugedQP
         @test MPSKitTaSK._is_host_qp(rg_rewrapped)
+        @test MPSKitTaSK._is_host_array(first(rg_rewrapped.VRs).data)
+        @test MPSKitTaSK._is_host_array(MPSKitTaSK._ref_tensor(rg_rewrapped.left_gs).data)
+        @test !MPSKit.istopological(rg_rewrapped)
+        @test MPSKitTaSK._is_host_array(rg_rewrapped[1].data)
 
         # Run through _task_lanczos_offloaded with _MockDeviceOp wrapping real EffectiveExcitationHamiltonian
         E_d = MPSKit.effective_excitation_renormalization_energy(H_su2, qp_su2, envs_su2, envs_su2)
         H_eff_d = MPSKit.EffectiveExcitationHamiltonian(H_su2, envs_su2, envs_su2, E_d)
         op_cpu = MPSKitTaSK._ExcitationOp(H_eff_d, alg_d.alg_environments, MPSKitTaSK._effective_backend(alg_d.backend, qp_su2))
-        op_dev = _MockDeviceOp(op_cpu)
+        op_dev = _MockDeviceOp(op_cpu, qp_su2)
 
         n0_d = MPSKitTaSK._qp_norm(qp_dev)
         phi_norm_d = rmul!(copy(qp_dev), inv(n0_d))
@@ -364,7 +434,7 @@ end
         # Device allocations: 1 copy of phi_norm_d + k_steps op_dev outputs + AT MOST 1 staging buffer q_dev
         @test _MOCK_DEV_ALLOCS[] <= (1 + k_steps + (k_steps >= 3 ? 1 : 0)) * n_sites
 
-        # store_basis = true: basis and phi0 are host-backed (zero extra device allocs at return!)
+        # store_basis = true: basis and phi0 are coherent host-backed QPs sharing one host gs/VLs template
         _reset_mock_counters!()
         res_dev_store = MPSKitTaSK._task_lanczos_offloaded(
             op_dev, copy(phi_norm_d), alg_d, alg_d.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true
@@ -373,13 +443,25 @@ end
         @test length(res_dev_store.basis) == k_steps
         @test MPSKitTaSK._is_host_qp(res_dev_store.phi0)
         @test all(MPSKitTaSK._is_host_qp, res_dev_store.basis)
-        @test _MOCK_D2H_COPIES[] == k_steps * n_sites
+        # Coherent host storage on left_gs, right_gs, VLs, and single shared template across all K basis vectors
+        @test MPSKitTaSK._is_host_array(first(res_dev_store.phi0.VLs).data)
+        @test MPSKitTaSK._is_host_array(MPSKitTaSK._ref_tensor(res_dev_store.phi0.left_gs).data)
+        @test !MPSKit.istopological(res_dev_store.phi0)
+        @test all(b -> b.left_gs === res_dev_store.phi0.left_gs && b.VLs === res_dev_store.phi0.VLs, res_dev_store.basis)
+        # Indexing `qp[1]` (`VL * X`) works coherently on host without mixed storage
+        @test norm(res_dev_store.phi0[1] - res_cpu.phi0[1]) < 1.0e-12
+        @test norm(res_dev_store.basis[end][1] - res_cpu.basis[end][1]) < 1.0e-11
+        # D2H copies = k_steps * n_sites (Xs) + ONE template conversion (VLs + non-missing gs tensors, independent of k_steps)
+        n_gs_tensors = count(!ismissing, qp_dev.left_gs.ALs) + count(!ismissing, qp_dev.left_gs.ARs) +
+            count(!ismissing, qp_dev.left_gs.ACs) + count(!ismissing, qp_dev.left_gs.Cs)
+        @test _MOCK_D2H_COPIES[] == (k_steps + 1) * n_sites + n_gs_tensors
         @test _MOCK_H2D_COPIES[] == div((k_steps - 2) * (k_steps - 1), 2) * n_sites
-        # Time evolution works directly on host-offloaded basis in CPU RAM
+        # Time evolution + indexing work directly on host-offloaded basis in CPU RAM
         ϕt_off = task_time_evolve(res_dev_store, 0.5)
         ϕt_cpu = task_time_evolve(res_cpu, 0.5)
         @test MPSKitTaSK._is_host_qp(ϕt_off)
         @test norm(ϕt_off - ϕt_cpu) < 1.0e-10
+        @test norm(ϕt_off[1] - ϕt_cpu[1]) < 1.0e-10
 
         # Zero-norm device QP early return through public task_lanczos(..., offload_basis = true)
         qp_zero_dev = _to_mock_device(MPSKit.LeftGaugedQP(zero, gs_su2, gs_su2; sector = one(SU2Irrep)))
@@ -388,6 +470,7 @@ end
         @test length(res_z_store.basis) == 1
         @test MPSKitTaSK._is_host_qp(res_z_store.phi0)
         @test MPSKitTaSK._is_host_qp(res_z_store.basis[1])
+        @test MPSKitTaSK._is_host_array(res_z_store.phi0[1].data)
 
         res_z_nostore = task_lanczos(H_su2, qp_zero_dev, alg_d, envs_su2, envs_su2; store_basis = false, offload_basis = true)
         @test isempty(res_z_nostore.energies)

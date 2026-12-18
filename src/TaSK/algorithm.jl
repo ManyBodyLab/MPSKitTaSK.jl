@@ -44,10 +44,11 @@ tangent vector `phi0`.
 When `offload_basis = true` and `phi0` resides on a non-host device (e.g. a GPU), Krylov basis
 vectors are stored in host RAM and staged onto the device one at a time via a single reusable
 staging buffer during reorthogonalization, keeping at most 4 working quasiparticle vectors on the
-device. If `store_basis = true`, the returned `basis` (and `phi0`) hold host-backed `Xs` tensors
-so the full basis remains in host RAM; if `store_basis = false`, `basis` is empty and `phi0`
-remains device-backed. When `phi0` already resides in host memory, `offload_basis = true`
-delegates directly to the standard `KrylovKit.LanczosIterator` path without extra copies.
+device. If `store_basis = true`, the returned `basis` and `phi0` are coherent host-backed `QP`
+states sharing a single host-adapted ground-state/nullspace template so the full basis remains in
+host RAM; if `store_basis = false`, `basis` is empty and `phi0` remains device-backed. When `phi0`
+already resides in host memory, `offload_basis = true` delegates directly to the standard
+`KrylovKit.LanczosIterator` path without extra copies.
 """
 function task_lanczos(
         H, phi0::MPSKit.QP, alg::TaSK = TaSK(),
@@ -75,7 +76,8 @@ function task_lanczos(
     n0 = _qp_norm(phi0)
     if n0 < alg.tol
         if offload_basis && store_basis && !_is_host_qp(phi0)
-            phi0_host = _wrap_host_qp(phi0, _offload_xs_to_host(phi0))
+            host_tpl = _to_host_template(phi0)
+            phi0_host = _wrap_host_qp(host_tpl, _offload_xs_to_host(phi0))
             return TaSKResult(TR[], TR[], SymTridiagonal(TR[], TR[]), TR(b0 * n0), TC(expval), phi0_host, [phi0_host])
         end
         return TaSKResult(TR[], TR[], SymTridiagonal(TR[], TR[]), TR(b0 * n0), TC(expval), phi0, store_basis ? [phi0] : typeof(phi0)[])
@@ -125,9 +127,14 @@ function task_lanczos(
     return TaSKResult(energies, weights, T_kr, total_b0, TC(expval), fact.V[1], basis)
 end
 
-@inline function _check_hermitian(α, scale_n)
-    abs(imag(α)) <= sqrt(max(eps(scale_n), eps(one(scale_n)))) ||
-        error("operator does not appear to be hermitian: $(imag(α)) vs $scale_n")
+# Scale-invariant Hermiticity check relative to `‖A v‖ = hypot(α, β₁, β₂)` (mirrors KrylovKit's
+# `warn_nonhermitian` scaling so large/small operator scales are never falsely rejected).
+@inline function _check_hermitian(α, β₁, β₂)
+    n = hypot(α, β₁, β₂)
+    iszero(n) && return nothing
+    tol = eps(one(n))^(2 / 5)
+    abs(imag(α)) <= tol * n ||
+        error("operator does not appear to be hermitian: $(imag(α)) vs $n")
     return nothing
 end
 
@@ -144,9 +151,30 @@ function _lowest_ritz_tridiag(αs::AbstractVector, βs::AbstractVector)
     return Float64(βs[k] * abs(F.vectors[end, 1])), only(F.values)
 end
 
-# Full MGS pass against `V[1..k]` using a single reusable device staging buffer `q_dev`
+struct _CGSStyle end
+struct _MGSStyle end
+
+@inline _orth_style(::Union{KrylovKit.ClassicalGramSchmidt, KrylovKit.ClassicalGramSchmidt2, KrylovKit.ClassicalGramSchmidtIR}) = _CGSStyle()
+@inline _orth_style(::Union{KrylovKit.ModifiedGramSchmidt, KrylovKit.ModifiedGramSchmidt2, KrylovKit.ModifiedGramSchmidtIR}) = _MGSStyle()
+@inline _orth_style(orth) = throw(ArgumentError("offload_basis = true does not support orthogonalizer of type $(typeof(orth))"))
+
+# Three-term Lanczos recurrence (classical vs modified inner-product order).
+function _lanczos_three_term!(::_CGSStyle, w, v_prev, v, βold)
+    α = inner(v, w)
+    w = add!!(w, v_prev, -convert(scalartype(v), βold))
+    w = add!!(w, v, -α)
+    return w, α
+end
+function _lanczos_three_term!(::_MGSStyle, w, v_prev, v, βold)
+    w = add!!(w, v_prev, -convert(scalartype(v), βold))
+    α = inner(v, w)
+    w = add!!(w, v, -α)
+    return w, α
+end
+
+# Full MGS/CGS pass against `V[1..k]` using a single reusable device staging buffer `q_dev`
 # for `V_host[1..k-2]` and the already-resident device vectors `v_prev = V[k-1]`, `v = V[k]`.
-function _mgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k::Int)
+function _reorth_pass!(::_MGSStyle, w, V_host, q_dev, v_prev, v, k::Int, s_buf)
     @inbounds for j in 1:(k - 2)
         _stage_host_to_qp!(q_dev, V_host[j])
         s = inner(q_dev, w)
@@ -159,7 +187,7 @@ function _mgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k::Int)
     return w, sv
 end
 
-function _cgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k::Int, s_buf::Vector)
+function _reorth_pass!(::_CGSStyle, w, V_host, q_dev, v_prev, v, k::Int, s_buf::Vector)
     resize!(s_buf, k)
     @inbounds for j in 1:(k - 2)
         _stage_host_to_qp!(q_dev, V_host[j])
@@ -176,137 +204,91 @@ function _cgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k::Int, s_buf::Vector
     return w, @inbounds(s_buf[k])
 end
 
-_lanczos_init_reorth!(
-    w, v, α, β, βold, ::Union{KrylovKit.ClassicalGramSchmidt, KrylovKit.ModifiedGramSchmidt}
-) = (w, α, β)
-
-function _lanczos_init_reorth!(
-        w, v, α, β, βold, ::Union{KrylovKit.ClassicalGramSchmidt2, KrylovKit.ModifiedGramSchmidt2}
-    )
-    TR = real(scalartype(v))
+@inline function _reorth_one!(::Val{:init}, style, w, V_host, q_dev, v_prev, v, k::Int, s_buf)
     dα = inner(v, w)
-    _check_hermitian(dα, hypot(dα, β))
-    α += dα
-    w = add!!(w, v, -dα)
-    β = TR(_qp_norm(w))
+    return add!!(w, v, -dα), dα
+end
+@inline function _reorth_one!(::Val{:expand}, style, w, V_host, q_dev, v_prev, v, k::Int, s_buf)
+    return _reorth_pass!(style, w, V_host, q_dev, v_prev, v, k, s_buf)
+end
+
+# Shared reorthogonalization rule driver for step 1 (`Val(:init)`) and step `k >= 2` (`Val(:expand)`).
+@inline function _reorthogonalize_offloaded!(
+        mode, style, ::Union{KrylovKit.ClassicalGramSchmidt, KrylovKit.ModifiedGramSchmidt},
+        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
+    )
     return w, α, β
 end
 
-function _lanczos_init_reorth!(
-        w, v, α, β, βold, orth::Union{KrylovKit.ClassicalGramSchmidtIR, KrylovKit.ModifiedGramSchmidtIR}
+function _reorthogonalize_offloaded!(
+        mode, style, ::Union{KrylovKit.ClassicalGramSchmidt2, KrylovKit.ModifiedGramSchmidt2},
+        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
     )
     TR = real(scalartype(v))
-    while eps(one(β)) < β < orth.η * βold
-        βold = β
-        dα = inner(v, w)
-        _check_hermitian(dα, hypot(dα, β))
+    w, dα = _reorth_one!(mode, style, w, V_host, q_dev, v_prev, v, k, s_buf)
+    α += dα
+    β = TR(_qp_norm(w))
+    return w, α, β
+end
+
+function _reorthogonalize_offloaded!(
+        mode, style, orth::Union{KrylovKit.ClassicalGramSchmidtIR, KrylovKit.ModifiedGramSchmidtIR},
+        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
+    )
+    TR = real(scalartype(v))
+    while eps(one(β)) < β < orth.η * nold
+        nold = β
+        w, dα = _reorth_one!(mode, style, w, V_host, q_dev, v_prev, v, k, s_buf)
         α += dα
-        w = add!!(w, v, -dα)
-        β = TR(_qp_norm(w))
-    end
-    return w, α, β
-end
-
-function _lanczos_init_reorth!(w, v, α, β, βold, orth)
-    throw(ArgumentError("offload_basis = true does not support orthogonalizer of type $(typeof(orth))"))
-end
-
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, ::KrylovKit.ClassicalGramSchmidt, s_buf
-    )
-    TS = scalartype(v)
-    TR = real(TS)
-    α = inner(v, w)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    w = add!!(w, v, -α)
-    β = TR(_qp_norm(w))
-    return w, α, β
-end
-
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, ::KrylovKit.ModifiedGramSchmidt, s_buf
-    )
-    TS = scalartype(v)
-    TR = real(TS)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    α = inner(v, w)
-    w = add!!(w, v, -α)
-    β = TR(_qp_norm(w))
-    return w, α, β
-end
-
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, ::KrylovKit.ClassicalGramSchmidt2, s_buf
-    )
-    TS = scalartype(v)
-    TR = real(TS)
-    α = inner(v, w)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    w = add!!(w, v, -α)
-    w, s_last = _cgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k, s_buf)
-    α += s_last
-    β = TR(_qp_norm(w))
-    return w, α, β
-end
-
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, ::KrylovKit.ModifiedGramSchmidt2, s_buf
-    )
-    TS = scalartype(v)
-    TR = real(TS)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    α = inner(v, w)
-    w = add!!(w, v, -α)
-    w, s_last = _mgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k)
-    α += s_last
-    β = TR(_qp_norm(w))
-    return w, α, β
-end
-
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, orth::KrylovKit.ClassicalGramSchmidtIR, s_buf
-    )
-    TS = scalartype(v)
-    TR = real(TS)
-    α = inner(v, w)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    w = add!!(w, v, -α)
-    ab2 = abs2(α) + abs2(βold)
-    β = TR(_qp_norm(w))
-    nold = sqrt(abs2(β) + ab2)
-    while eps(one(β)) < β < orth.η * nold
-        nold = β
-        w, s_last = _cgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k, s_buf)
-        α += s_last
         β = TR(_qp_norm(w))
     end
     return w, α, β
 end
 
 function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, orth::KrylovKit.ModifiedGramSchmidtIR, s_buf
+        style, orth, w, v_prev, v, βold, V_host, q_dev, k::Int, s_buf
     )
-    TS = scalartype(v)
-    TR = real(TS)
-    w = add!!(w, v_prev, -convert(TS, βold))
-    α = inner(v, w)
-    w = add!!(w, v, -α)
-    ab2 = abs2(α) + abs2(βold)
+    TR = real(scalartype(v))
+    w, α = _lanczos_three_term!(style, w, v_prev, v, βold)
     β = TR(_qp_norm(w))
-    nold = sqrt(abs2(β) + ab2)
-    while eps(one(β)) < β < orth.η * nold
-        nold = β
-        w, s_last = _mgs_pass_offloaded!(w, V_host, q_dev, v_prev, v, k)
-        α += s_last
-        β = TR(_qp_norm(w))
-    end
-    return w, α, β
+    nold = sqrt(abs2(β) + abs2(α) + abs2(βold))
+    return _reorthogonalize_offloaded!(
+        Val(:expand), style, orth, w, α, β, nold, V_host, q_dev, v_prev, v, k, s_buf
+    )
 end
 
-function _lanczos_step_offloaded!(
-        w, v_prev, v, βold, V_host, q_dev, k::Int, orth, s_buf
-    )
-    throw(ArgumentError("offload_basis = true does not support orthogonalizer of type $(typeof(orth))"))
+# Dedicated loop body so `with_verbosity` closure captures only immutable bindings (zero `Core.Box`).
+function _run_lanczos_offloaded_loop!(
+        op, v::Q, w::Q, β::TR, αs::Vector{TR}, βs::Vector{TR},
+        V_host, s_buf, alg::TaSK, tol_eff::Float64,
+        style, need_reorth::Bool, keep_all_host::Bool
+    ) where {Q <: MPSKit.QP, TR <: Real}
+    v_prev::Q = v
+    q_dev::Union{Nothing, Q} = nothing
+    orth = alg.orth
+    log = IterLog("TaSK")
+    @log_initialization loginit!(log, _lowest_ritz_tridiag(αs, βs)...)
+    while length(αs) < alg.krylovdim && β >= tol_eff
+        βold = β
+        rmul!(w, inv(βold))
+        v_prev = v
+        v = w
+        k = length(αs) + 1
+        if keep_all_host
+            push!(V_host, _offload_xs_to_host(v))
+        end
+        if need_reorth && k >= 3 && isnothing(q_dev)
+            q_dev = similar(v)
+        end
+        w = op(v)
+        w, α_k, β = _lanczos_step_offloaded!(style, orth, w, v_prev, v, βold, V_host, q_dev, k, s_buf)
+        _check_hermitian(α_k, βold, β)
+        push!(αs, TR(real(α_k)))
+        push!(βs, β)
+        @log_iteration logiter!(log, length(αs), _lowest_ritz_tridiag(αs, βs)...)
+    end
+    @log_convergence logfinish!(log, length(αs), _lowest_ritz_tridiag(αs, βs)...)
+    return v, v_prev, q_dev
 end
 
 function _task_lanczos_offloaded(
@@ -314,15 +296,7 @@ function _task_lanczos_offloaded(
         total_b0::Real, expval::Number, store_basis::Bool
     )
     orth = alg.orth
-    if !(
-            orth isa Union{
-                KrylovKit.ClassicalGramSchmidt, KrylovKit.ModifiedGramSchmidt,
-                KrylovKit.ClassicalGramSchmidt2, KrylovKit.ModifiedGramSchmidt2,
-                KrylovKit.ClassicalGramSchmidtIR, KrylovKit.ModifiedGramSchmidtIR,
-            }
-        )
-        throw(ArgumentError("offload_basis = true does not support orthogonalizer of type $(typeof(orth))"))
-    end
+    style = _orth_style(orth)
 
     # Step 1: mirrors KrylovKit.initialize(LanczosIterator(...)) while holding only (v, w) on device.
     β₀ = real(scalartype(phi_norm))(_qp_norm(phi_norm))
@@ -343,12 +317,15 @@ function _task_lanczos_offloaded(
     TR = real(TS)
     TC = complex(TR)
 
-    α = inner(v, w)
-    _check_hermitian(α, abs(α))
     βold_init = TR(_qp_norm(w))
+    α = inner(v, w)
     w = add!!(w, v, -α)
     β = TR(_qp_norm(w))
-    w, α, β = _lanczos_init_reorth!(w, v, α, β, βold_init, orth)
+    s_buf = TS[]
+    w, α, β = _reorthogonalize_offloaded!(
+        Val(:init), style, orth, w, α, β, βold_init, nothing, nothing, v, v, 1, s_buf
+    )
+    _check_hermitian(α, zero(β), β)
 
     αs = TR[TR(real(α))]
     βs = TR[β]
@@ -361,33 +338,14 @@ function _task_lanczos_offloaded(
     sizehint!(V_host, keep_all_host ? alg.krylovdim : 1)
     push!(V_host, _offload_xs_to_host(v))
 
-    q_dev = nothing
-    s_buf = TS[]
-    v_prev = v
-
-    log = IterLog("TaSK")
-    with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, _lowest_ritz_tridiag(αs, βs)...)
-        while length(αs) < alg.krylovdim && β >= tol_eff
-            βold = β
-            rmul!(w, inv(βold))
-            v_prev = v
-            v = w
-            k = length(αs) + 1
-            if keep_all_host
-                push!(V_host, _offload_xs_to_host(v))
-            end
-            if need_reorth && k >= 3 && isnothing(q_dev)
-                q_dev = similar(v)
-            end
-            w = op(v)
-            w, α_k, β = _lanczos_step_offloaded!(w, v_prev, v, βold, V_host, q_dev, k, orth, s_buf)
-            _check_hermitian(α_k, hypot(α_k, β, βold))
-            push!(αs, TR(real(α_k)))
-            push!(βs, β)
-            @log_iteration logiter!(log, length(αs), _lowest_ritz_tridiag(αs, βs)...)
+    v_final, v_prev_final, q_dev_final = let op = op, v = v, w = w, β = β, αs = αs, βs = βs,
+            V_host = V_host, s_buf = s_buf, alg = alg, tol_eff = tol_eff,
+            style = style, need_reorth = need_reorth, keep_all_host = keep_all_host
+        with_verbosity(; alg.verbosity) do
+            _run_lanczos_offloaded_loop!(
+                op, v, w, β, αs, βs, V_host, s_buf, alg, tol_eff, style, need_reorth, keep_all_host
+            )
         end
-        @log_convergence logfinish!(log, length(αs), _lowest_ritz_tridiag(αs, βs)...)
     end
 
     if length(βs) == length(αs)
@@ -401,18 +359,19 @@ function _task_lanczos_offloaded(
     weights = (b0_out^2) .* abs2.(F.vectors[1, :])
 
     if store_basis
-        basis_host = [_wrap_host_qp(v, bufs) for bufs in V_host]
+        host_tpl = _to_host_template(v_final)
+        basis_host = [_wrap_host_qp(host_tpl, bufs) for bufs in V_host]
         return TaSKResult(energies, weights, T_kr, b0_out, TC(expval), basis_host[1], basis_host)
     else
         # Reuse an existing device buffer to return normalized phi0 on device without extra VRAM.
         phi1_dev = if length(αs) == 1
-            v
+            v_final
         elseif length(αs) == 2
-            v_prev
-        elseif !isnothing(q_dev)
-            _stage_host_to_qp!(q_dev, V_host[1])
+            v_prev_final
+        elseif !isnothing(q_dev_final)
+            _stage_host_to_qp!(q_dev_final, V_host[1])
         else
-            _stage_host_to_qp!(v, V_host[1])
+            _stage_host_to_qp!(v_final, V_host[1])
         end
         return TaSKResult(energies, weights, T_kr, b0_out, TC(expval), phi1_dev, typeof(phi1_dev)[])
     end

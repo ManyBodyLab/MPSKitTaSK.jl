@@ -128,7 +128,66 @@ function _host_xs_from_bufs(template::MPSKit.QP, bufs::Vector{Vector{T}}) where 
     return Xs_host
 end
 
-# Wrap host `Vector{T}` buffers as a host-backed `QP` sharing the template's ground state and nullspaces.
+@inline function _to_host_tensor(t::TensorMap{T}) where {T}
+    _is_host_array(t.data) && return t
+    dst = Vector{T}(undef, length(t.data))
+    copyto!(dst, t.data)
+    return TensorMap{T}(dst, space(t))
+end
+@inline _to_host_tensor(t::AbstractTensorMap) = _to_host_tensor(convert(TensorMap, t))
+@inline _to_host_tensor(::Missing) = missing
+
+function _to_host_mps(mps::MPSKit.FiniteMPS{A, B}) where {A, B}
+    t = _ref_tensor(mps)
+    if !isnothing(t) && (t isa TensorMap ? _is_host_array(t.data) : _is_host_storage(TensorKit.storagetype(t)))
+        return mps
+    end
+    TA = _host_tensormap_type(A, scalartype(A))
+    TB = _host_tensormap_type(B, scalartype(B))
+    ALs = map!(_to_host_tensor, Vector{Union{Missing, TA}}(undef, length(mps.ALs)), mps.ALs)
+    ARs = map!(_to_host_tensor, Vector{Union{Missing, TA}}(undef, length(mps.ARs)), mps.ARs)
+    ACs = map!(_to_host_tensor, Vector{Union{Missing, TA}}(undef, length(mps.ACs)), mps.ACs)
+    Cs = map!(_to_host_tensor, Vector{Union{Missing, TB}}(undef, length(mps.Cs)), mps.Cs)
+    return MPSKit.FiniteMPS{TA, TB}(ALs, ARs, ACs, Cs)
+end
+function _to_host_mps(mps::MPSKit.InfiniteMPS)
+    t = _ref_tensor(mps)
+    if !isnothing(t) && (t isa TensorMap ? _is_host_array(t.data) : _is_host_storage(TensorKit.storagetype(t)))
+        return mps
+    end
+    AL = MPSKit.PeriodicArray(map(_to_host_tensor, mps.AL.data))
+    AR = MPSKit.PeriodicArray(map(_to_host_tensor, mps.AR.data))
+    C = MPSKit.PeriodicArray(map(_to_host_tensor, mps.C.data))
+    AC = MPSKit.PeriodicArray(map(_to_host_tensor, mps.AC.data))
+    return MPSKit.InfiniteMPS{eltype(AL), eltype(C)}(AL, AR, C, AC)
+end
+_to_host_mps(mps) = mps
+
+function _to_host_tensor_vec(ts::Vector{T1}) where {T1}
+    T_host = _host_tensormap_type(T1, scalartype(T1))
+    out = Vector{T_host}(undef, length(ts))
+    @inbounds for i in eachindex(ts)
+        out[i] = _to_host_tensor(ts[i])
+    end
+    return out
+end
+
+# Build a single host-backed `QP` template (converting `left_gs`, `right_gs`, `VLs`/`VRs` once)
+# to be shared by reference across `phi0` and all `basis[j]` vectors when `store_basis = true`.
+function _to_host_template(qp::MPSKit.LeftGaugedQP)
+    lgs_h = _to_host_mps(qp.left_gs)
+    rgs_h = qp.right_gs === qp.left_gs ? lgs_h : _to_host_mps(qp.right_gs)
+    VLs_h = _to_host_tensor_vec(qp.VLs)
+    return MPSKit.LeftGaugedQP(lgs_h, rgs_h, VLs_h, qp.Xs, qp.momentum)
+end
+function _to_host_template(qp::MPSKit.RightGaugedQP)
+    lgs_h = _to_host_mps(qp.left_gs)
+    rgs_h = qp.right_gs === qp.left_gs ? lgs_h : _to_host_mps(qp.right_gs)
+    VRs_h = _to_host_tensor_vec(qp.VRs)
+    return MPSKit.RightGaugedQP(lgs_h, rgs_h, qp.Xs, VRs_h, qp.momentum)
+end
+
+# Wrap host `Vector{T}` buffers as a host-backed `QP` sharing the host template's ground state and nullspaces.
 function _wrap_host_qp(template::MPSKit.LeftGaugedQP, bufs::Vector{Vector{T}}) where {T}
     Xs_host = _host_xs_from_bufs(template, bufs)
     return MPSKit.LeftGaugedQP(template.left_gs, template.right_gs, template.VLs, Xs_host, template.momentum)
