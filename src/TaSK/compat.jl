@@ -77,6 +77,67 @@ _all_zero_imag(data::AbstractArray{<:Complex}) = all(_is_zero_imag, data)
 @inline _is_host_array(x::SubArray) = _is_host_array(parent(x))
 @inline _is_host_array(::Any) = false
 
+@inline _is_host_storage(::Type{<:Array}) = true
+@inline _is_host_storage(::Type{<:SubArray{<:Any, <:Any, P}}) where {P} = _is_host_storage(P)
+@inline _is_host_storage(::Type) = false
+
+# Check whether a quasiparticle state stores its variational `Xs` tensors in CPU host memory.
+@inline function _is_host_qp(qp::MPSKit.QP)
+    isempty(qp.Xs) && return true
+    t = first(qp.Xs)
+    return t isa TensorMap ? _is_host_array(t.data) : _is_host_storage(TensorKit.storagetype(t))
+end
+
+_host_tensormap_type(::Type{<:TensorMap{<:Any, S, N₁, N₂}}, ::Type{T}) where {S, N₁, N₂, T} =
+    TensorMap{T, S, N₁, N₂, Vector{T}}
+_host_tensormap_type(::Type, ::Type) = TensorMap
+
+# Copy variational `Xs` data buffers of `qp` into newly allocated host `Vector{T}`s.
+function _offload_xs_to_host(qp::MPSKit.QP)
+    T = scalartype(qp)
+    bufs = Vector{Vector{T}}(undef, length(qp.Xs))
+    @inbounds for i in eachindex(qp.Xs)
+        x = qp.Xs[i]
+        src = x isa TensorMap ? x.data : convert(TensorMap, x).data
+        dst = Vector{T}(undef, length(src))
+        copyto!(dst, src)
+        bufs[i] = dst
+    end
+    return bufs
+end
+
+# Copy host `Xs` buffers into an existing reusable device staging `QP` without allocating on device.
+function _stage_host_to_qp!(q_dev::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
+    @inbounds for i in eachindex(q_dev.Xs, bufs)
+        x = q_dev.Xs[i]
+        if x isa TensorMap
+            copyto!(x.data, bufs[i])
+        else
+            copy!(x, TensorMap{T}(bufs[i], space(x)))
+        end
+    end
+    return q_dev
+end
+
+function _host_xs_from_bufs(template::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
+    T_host = _host_tensormap_type(eltype(template.Xs), T)
+    Xs_host = Vector{T_host}(undef, length(bufs))
+    @inbounds for i in eachindex(bufs)
+        Xs_host[i] = TensorMap{T}(bufs[i], space(template.Xs[i]))
+    end
+    return Xs_host
+end
+
+# Wrap host `Vector{T}` buffers as a host-backed `QP` sharing the template's ground state and nullspaces.
+function _wrap_host_qp(template::MPSKit.LeftGaugedQP, bufs::Vector{Vector{T}}) where {T}
+    Xs_host = _host_xs_from_bufs(template, bufs)
+    return MPSKit.LeftGaugedQP(template.left_gs, template.right_gs, template.VLs, Xs_host, template.momentum)
+end
+function _wrap_host_qp(template::MPSKit.RightGaugedQP, bufs::Vector{Vector{T}}) where {T}
+    Xs_host = _host_xs_from_bufs(template, bufs)
+    return MPSKit.RightGaugedQP(template.left_gs, template.right_gs, Xs_host, template.VRs, template.momentum)
+end
+
 # Check whether an environment object stores complex tensors (compatible with upstream & forked MPSKit).
 _envs_is_complex(::Nothing) = false
 function _envs_is_complex(envs)

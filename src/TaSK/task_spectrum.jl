@@ -11,9 +11,14 @@ function task_lanczos(
         gs_envs = nothing,
         envs = gs_envs,
         solver = MPSKit.Defaults.linearsolver,
-        store_basis::Bool = true
+        store_basis::Bool = true,
+        offload_basis::Bool = false
     )
-    return task_spectrum(H, O, gs, alg; site = site, momentum = momentum, amplitudes = coeffs, sector = sector, envs = envs, solver = solver, store_basis = store_basis)
+    return task_spectrum(
+        H, O, gs, alg;
+        site = site, momentum = momentum, amplitudes = coeffs, sector = sector,
+        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis
+    )
 end
 
 function task_lanczos(O, pos::Int, gs::MPSKit.AbstractMPS, H::MPSKit.AbstractMPO; kwargs...)
@@ -32,11 +37,13 @@ function task_lanczos(
 end
 
 """
-    task_spectrum(H, O, gs::MPSKit.AbstractMPS, alg::TaSK = TaSK(); site, momentum, kwargs...) -> TaSKResult
+    task_spectrum(H, O, gs::MPSKit.AbstractMPS, alg::TaSK = TaSK(); site, momentum, offload_basis = false, kwargs...) -> TaSKResult
 
 Project `O|gs⟩` onto the quasiparticle tangent space of the finite MPS `gs` (at `site`, or summed over the chain at
 `momentum` ∈ 2π/L ℤ; see [`project_tangent`](@ref)) and run the TaSK Lanczos recursion of `H` from it.
 The poles and weights of the spectral function are returned as a [`TaSKResult`](@ref).
+Set `offload_basis = true` to store Krylov basis vectors in host RAM during device-backed (e.g. GPU) runs
+(see [`task_lanczos`](@ref)).
 """
 function task_spectrum(
         H, O, gs::MPSKit.AbstractMPS, alg::TaSK = TaSK();
@@ -51,12 +58,16 @@ function task_spectrum(
         envs = gs_envs,
         lenvs = isnothing(envs) ? MPSKit.environments(gs, H, gs) : envs,
         solver = MPSKit.Defaults.linearsolver,
-        store_basis::Bool = true
+        store_basis::Bool = true,
+        offload_basis::Bool = false
     )
     amps = !isnothing(amplitudes) ? amplitudes : coeffs
     qp, b0, expval = project_tangent(O, gs; site = pos, k = momentum, amplitudes = amps, sector = sector, left_gs = gs, solver = solver)
     renvs = !MPSKit.istopological(qp) ? lenvs : MPSKit.environments(qp.right_gs, H, qp.right_gs)
-    return task_lanczos(H, qp, alg, lenvs, renvs; b0 = b0, expval = expval, store_basis = store_basis)
+    return task_lanczos(
+        H, qp, alg, lenvs, renvs;
+        b0 = b0, expval = expval, store_basis = store_basis, offload_basis = offload_basis
+    )
 end
 
 function task_spectrum(H, O, gs::MPSKit.AbstractMPS, momentum::Real, alg::TaSK = TaSK(); kwargs...)
@@ -80,9 +91,14 @@ function task_spectrum(
         gs_envs = nothing,
         envs = gs_envs,
         solver = MPSKit.Defaults.linearsolver,
-        store_basis::Bool = true
+        store_basis::Bool = true,
+        offload_basis::Bool = false
     )
-    res = task_spectrum(H, O, gs, alg; site = site, momentum = momentum, amplitudes = coeffs, sector = sector, envs = envs, solver = solver, store_basis = store_basis)
+    res = task_spectrum(
+        H, O, gs, alg;
+        site = site, momentum = momentum, amplitudes = coeffs, sector = sector,
+        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis
+    )
     return _broaden_task_result(res, omega_grid; broadening = broadening, eta = eta, sigma = sigma, n_cfe = n_cfe)
 end
 
@@ -117,7 +133,8 @@ function dynamical_structure_factor(
         coeffs = amplitudes,
         sector = nothing,
         solver = MPSKit.Defaults.linearsolver,
-        store_basis::Bool = false
+        store_basis::Bool = false,
+        offload_basis::Bool = false
     )
     isnothing(H) && throw(ArgumentError("Hamiltonian H must be provided to dynamical_structure_factor"))
     lenvs = isnothing(envs) ? MPSKit.environments(gs, H, gs) : envs
@@ -140,7 +157,8 @@ function dynamical_structure_factor(
             momentum = k, gs_envs = lenvs, alg = alg,
             broadening = broadening, eta = eta, sigma = sigma, n_cfe = n_cfe,
             site = site, amplitudes = coeffs,
-            sector = sector, solver = solver, store_basis = store_basis
+            sector = sector, solver = solver, store_basis = store_basis,
+            offload_basis = offload_basis
         )
         res = spec.result
         S_k = spec.S_omega
