@@ -212,17 +212,22 @@ end
     return _reorth_pass!(style, w, V_host, q_dev, v_prev, v, k, s_buf)
 end
 
-# Shared reorthogonalization rule driver for step 1 (`Val(:init)`) and step `k >= 2` (`Val(:expand)`).
-@inline function _reorthogonalize_offloaded!(
+# Shared reorthogonalization + final residual-norm driver for step 1 (`Val(:init)`) and step
+# `k >= 2` (`Val(:expand)`). Evaluates `_qp_norm(w)` only where required: once after projection
+# for single-pass CGS/MGS, once after the mandatory second pass for CGS2/MGS2 (never pre-pass),
+# and pre/post as needed by the iterative reorthogonalization criterion for CGSIR/MGSIR.
+function _reorthogonalize_offloaded!(
         mode, style, ::Union{KrylovKit.ClassicalGramSchmidt, KrylovKit.ModifiedGramSchmidt},
-        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
+        w, α, βold_ref, V_host, q_dev, v_prev, v, k::Int, s_buf
     )
+    TR = real(scalartype(v))
+    β = TR(_qp_norm(w))
     return w, α, β
 end
 
 function _reorthogonalize_offloaded!(
         mode, style, ::Union{KrylovKit.ClassicalGramSchmidt2, KrylovKit.ModifiedGramSchmidt2},
-        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
+        w, α, βold_ref, V_host, q_dev, v_prev, v, k::Int, s_buf
     )
     TR = real(scalartype(v))
     w, dα = _reorth_one!(mode, style, w, V_host, q_dev, v_prev, v, k, s_buf)
@@ -233,9 +238,11 @@ end
 
 function _reorthogonalize_offloaded!(
         mode, style, orth::Union{KrylovKit.ClassicalGramSchmidtIR, KrylovKit.ModifiedGramSchmidtIR},
-        w, α, β, nold, V_host, q_dev, v_prev, v, k::Int, s_buf
+        w, α, βold_ref, V_host, q_dev, v_prev, v, k::Int, s_buf
     )
     TR = real(scalartype(v))
+    β = TR(_qp_norm(w))
+    nold = mode === Val(:init) ? βold_ref : sqrt(abs2(β) + abs2(α) + abs2(βold_ref))
     while eps(one(β)) < β < orth.η * nold
         nold = β
         w, dα = _reorth_one!(mode, style, w, V_host, q_dev, v_prev, v, k, s_buf)
@@ -248,12 +255,9 @@ end
 function _lanczos_step_offloaded!(
         style, orth, w, v_prev, v, βold, V_host, q_dev, k::Int, s_buf
     )
-    TR = real(scalartype(v))
     w, α = _lanczos_three_term!(style, w, v_prev, v, βold)
-    β = TR(_qp_norm(w))
-    nold = sqrt(abs2(β) + abs2(α) + abs2(βold))
     return _reorthogonalize_offloaded!(
-        Val(:expand), style, orth, w, α, β, nold, V_host, q_dev, v_prev, v, k, s_buf
+        Val(:expand), style, orth, w, α, βold, V_host, q_dev, v_prev, v, k, s_buf
     )
 end
 
@@ -317,13 +321,13 @@ function _task_lanczos_offloaded(
     TR = real(TS)
     TC = complex(TR)
 
-    βold_init = TR(_qp_norm(w))
+    βold_init = orth isa Union{KrylovKit.ClassicalGramSchmidtIR, KrylovKit.ModifiedGramSchmidtIR} ?
+        TR(_qp_norm(w)) : zero(TR)
     α = inner(v, w)
     w = add!!(w, v, -α)
-    β = TR(_qp_norm(w))
     s_buf = TS[]
     w, α, β = _reorthogonalize_offloaded!(
-        Val(:init), style, orth, w, α, β, βold_init, nothing, nothing, v, v, 1, s_buf
+        Val(:init), style, orth, w, α, βold_init, nothing, nothing, v, v, 1, s_buf
     )
     _check_hermitian(α, zero(β), β)
 

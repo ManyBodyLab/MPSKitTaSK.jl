@@ -16,11 +16,13 @@ end
 const _MOCK_D2H_COPIES = Ref(0)
 const _MOCK_H2D_COPIES = Ref(0)
 const _MOCK_DEV_ALLOCS = Ref(0)
+const _MOCK_NORM_CALLS = Ref(0)
 
 function _reset_mock_counters!()
     _MOCK_D2H_COPIES[] = 0
     _MOCK_H2D_COPIES[] = 0
     _MOCK_DEV_ALLOCS[] = 0
+    _MOCK_NORM_CALLS[] = 0
     return nothing
 end
 
@@ -61,6 +63,21 @@ function Base.copyto!(dst::_MockDeviceVector{T}, src::_MockDeviceVector{T}) wher
 end
 
 TensorKit.similarstoragetype(::Type{<:_MockDeviceVector}, ::Type{S}) where {S <: Number} = _MockDeviceVector{S}
+
+if isdefined(MPSKit, :_tensor_norm2_f64)
+    function MPSKit._tensor_norm2_f64(
+            t::TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}
+        ) where {T <: Number, S <: TensorKit.ElementarySpace, N₁, N₂}
+        _MOCK_NORM_CALLS[] += 1
+        return MPSKit._tensor_norm2_f64(TensorMap{T}(t.data.data, space(t)))
+    end
+end
+function LinearAlgebra.norm(
+        t::TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}, p::Real = 2
+    ) where {T <: Number, S <: TensorKit.ElementarySpace, N₁, N₂}
+    _MOCK_NORM_CALLS[] += 1
+    return LinearAlgebra.norm(TensorMap{T}(t.data.data, space(t)), p)
+end
 
 _mock_tm_type(::Type{<:TensorMap{T, S, N₁, N₂}}) where {T, S, N₁, N₂} = TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}
 function _to_mock_device(t::TensorMap{T}) where {T}
@@ -433,6 +450,29 @@ end
         @test _MOCK_H2D_COPIES[] == expected_h2d
         # Device allocations: 1 copy of phi_norm_d + k_steps op_dev outputs + AT MOST 1 staging buffer q_dev
         @test _MOCK_DEV_ALLOCS[] <= (1 + k_steps + (k_steps >= 3 ? 1 : 0)) * n_sites
+        # Exactly 1 norm reduction for β₀ + 1 per Lanczos step (no redundant pre-reorth norm for MGS2)
+        @test _MOCK_NORM_CALLS[] == (1 + k_steps) * n_sites
+
+        # Verify exact single-norm-per-step count across CGS2, MGS, CGS (and pre+post for MGSIR)
+        for orth_chk in (
+                KrylovKit.ClassicalGramSchmidt2(),
+                KrylovKit.ModifiedGramSchmidt(),
+                KrylovKit.ClassicalGramSchmidt(),
+            )
+            alg_chk = TaSK(; krylovdim = 6, tol = 1.0e-12, verbosity = 0, orth = orth_chk)
+            _reset_mock_counters!()
+            res_chk = MPSKitTaSK._task_lanczos_offloaded(
+                op_dev, copy(phi_norm_d), alg_chk, alg_chk.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false
+            )
+            k_chk = length(res_chk.energies)
+            @test _MOCK_NORM_CALLS[] == (1 + k_chk) * n_sites
+        end
+        alg_ir = TaSK(; krylovdim = 6, tol = 1.0e-12, verbosity = 0, orth = KrylovKit.ModifiedGramSchmidtIR())
+        _reset_mock_counters!()
+        res_ir = MPSKitTaSK._task_lanczos_offloaded(
+            op_dev, copy(phi_norm_d), alg_ir, alg_ir.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false
+        )
+        @test _MOCK_NORM_CALLS[] >= (2 + length(res_ir.energies)) * n_sites
 
         # store_basis = true: basis and phi0 are coherent host-backed QPs sharing one host gs/VLs template
         _reset_mock_counters!()
