@@ -106,6 +106,44 @@ function _offload_xs_to_host(qp::MPSKit.QP)
     return bufs
 end
 
+@inline _tensor_data_length(x::TensorMap) = length(x.data)
+@inline _tensor_data_length(x::AbstractTensorMap) = length(convert(TensorMap, x).data)
+
+function _qp_site_lengths(qp::MPSKit.QP)
+    lens = Vector{Int}(undef, length(qp.Xs))
+    @inbounds for i in eachindex(qp.Xs)
+        lens[i] = _tensor_data_length(qp.Xs[i])
+    end
+    return lens
+end
+
+# Allocate a single reusable host buffer matching the variational `Xs` tensors of `qp`.
+function _alloc_host_xs_buf(qp::MPSKit.QP)
+    T = scalartype(qp)
+    bufs = Vector{Vector{T}}(undef, length(qp.Xs))
+    @inbounds for i in eachindex(qp.Xs)
+        bufs[i] = Vector{T}(undef, _tensor_data_length(qp.Xs[i]))
+    end
+    return bufs
+end
+
+# Copy variational `Xs` data buffers of `qp` into pre-allocated host `bufs` (zero host allocations).
+function _offload_xs_into_host!(bufs::Vector{Vector{T}}, qp::MPSKit.QP) where {T}
+    length(bufs) == length(qp.Xs) || throw(
+        DimensionMismatch("host buffer site count ($(length(bufs))) != QP site count ($(length(qp.Xs)))")
+    )
+    @inbounds for i in eachindex(qp.Xs, bufs)
+        x = qp.Xs[i]
+        src = x isa TensorMap ? x.data : convert(TensorMap, x).data
+        dst = bufs[i]
+        length(dst) == length(src) || throw(
+            DimensionMismatch("host buffer site $i length ($(length(dst))) != QP tensor length ($(length(src)))")
+        )
+        copyto!(dst, src)
+    end
+    return bufs
+end
+
 # Copy host `Xs` buffers into an existing reusable device staging `QP` without allocating on device.
 function _stage_host_to_qp!(q_dev::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
     @inbounds for i in eachindex(q_dev.Xs, bufs)
@@ -219,6 +257,49 @@ end
 function _wrap_host_qp(template::MPSKit.RightGaugedQP, bufs::Vector{Vector{T}}) where {T}
     Xs_host = _host_xs_from_bufs(template, bufs)
     return MPSKit.RightGaugedQP(template.left_gs, template.right_gs, Xs_host, template.VRs, template.momentum)
+end
+
+@inline _convert_tensor_eltype(t::TensorMap, ::Type{Tt}) where {Tt <: Number} = _convert_storage(t, t, Tt)
+@inline _convert_tensor_eltype(t::AbstractTensorMap, ::Type{Tt}) where {Tt <: Number} =
+    _convert_tensor_eltype(convert(TensorMap, t), Tt)
+@inline _convert_tensor_eltype(::Missing, ::Type) = missing
+
+function _convert_mps_eltype(mps::MPSKit.FiniteMPS, ::Type{Tt}) where {Tt <: Number}
+    scalartype(mps) === Tt && return mps
+    t_ref = _ref_tensor(mps)
+    isnothing(t_ref) && return mps
+    ALs = [_convert_tensor_eltype(t, Tt) for t in mps.ALs]
+    ARs = [_convert_tensor_eltype(t, Tt) for t in mps.ARs]
+    ACs = [_convert_tensor_eltype(t, Tt) for t in mps.ACs]
+    Cs = [_convert_tensor_eltype(t, Tt) for t in mps.Cs]
+    TA = typeof(first(t for t in ALs if !ismissing(t)))
+    TB = typeof(first(t for t in Cs if !ismissing(t)))
+    return MPSKit.FiniteMPS{TA, TB}(
+        Vector{Union{Missing, TA}}(ALs),
+        Vector{Union{Missing, TA}}(ARs),
+        Vector{Union{Missing, TA}}(ACs),
+        Vector{Union{Missing, TB}}(Cs),
+    )
+end
+_convert_mps_eltype(mps::MPSKit.InfiniteMPS, ::Type{Tt}) where {Tt <: Complex} =
+    scalartype(mps) === Tt ? mps : complex(mps)
+_convert_mps_eltype(mps, ::Type) = mps
+
+function _promote_qp_to_complex(qp::MPSKit.LeftGaugedQP, ::Type{TC}) where {TC <: Complex}
+    scalartype(qp) === TC && return qp
+    lgs_c = _convert_mps_eltype(qp.left_gs, TC)
+    rgs_c = qp.right_gs === qp.left_gs ? lgs_c : _convert_mps_eltype(qp.right_gs, TC)
+    VLs_c = [_convert_tensor_eltype(v, TC) for v in qp.VLs]
+    Xs_c = [_convert_tensor_eltype(x, TC) for x in qp.Xs]
+    return MPSKit.LeftGaugedQP(lgs_c, rgs_c, VLs_c, Xs_c, qp.momentum)
+end
+function _promote_qp_to_complex(qp::MPSKit.RightGaugedQP, ::Type{TC}) where {TC <: Complex}
+    scalartype(qp) === TC && return qp
+    lgs_c = _convert_mps_eltype(qp.left_gs, TC)
+    rgs_c = qp.right_gs === qp.left_gs ? lgs_c : _convert_mps_eltype(qp.right_gs, TC)
+    VRs_c = [_convert_tensor_eltype(v, TC) for v in qp.VRs]
+    Xs_c = [_convert_tensor_eltype(x, TC) for x in qp.Xs]
+    return MPSKit.RightGaugedQP(lgs_c, rgs_c, Xs_c, VRs_c, qp.momentum)
 end
 
 # Check whether an environment object stores complex tensors (compatible with upstream & forked MPSKit).

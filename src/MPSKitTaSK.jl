@@ -19,6 +19,7 @@ using Random: MersenneTwister
 export TaSK, TaSKResult
 export project_tangent, project_tangent!
 export task_lanczos, task_spectrum, task_time_evolve, tdvp_correlator, tdvp_structure_factor
+export save_lanczos_checkpoint, load_lanczos_checkpoint
 export dynamical_structure_factor, dynamical_correlator, evaluate_correlator
 export gaussian_broadening, lorentzian_broadening, cfe_broadening, spectral_moments
 export broaden, spectral_map, correlator_spectrum
@@ -27,6 +28,7 @@ export LocalMPO, local_mpo, spin_vector_operator, spin_exchange_operator
 export plot_spectral_function
 
 include("TaSK/compat.jl")
+include("TaSK/checkpoint.jl")
 include("TaSK/algorithm.jl")
 include("TaSK/local_operators.jl")
 include("TaSK/projection.jl")

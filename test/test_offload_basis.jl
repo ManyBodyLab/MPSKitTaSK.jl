@@ -1,5 +1,6 @@
 using Test
 using LinearAlgebra
+using Random: MersenneTwister
 using KrylovKit: KrylovKit
 using VectorInterface: VectorInterface, inner
 using MPSKit: MPSKit
@@ -375,7 +376,7 @@ end
             res_zop = MPSKitTaSK._task_lanczos_offloaded(zero_op, copy(phi_norm_h), alg_sc, alg_sc.tol, 1.0, 0.0im, false)
             @test length(res_zop.energies) == 1 && res_zop.energies[1] == 0.0
 
-            # Zero Core.Box in _task_lanczos_offloaded and _run_lanczos_offloaded_loop!
+            # Zero Core.Box in _task_lanczos_offloaded, _task_lanczos_offloaded_core, and _run_lanczos_offloaded_loop!
             ci_off = only(
                 code_typed(
                     MPSKitTaSK._task_lanczos_offloaded,
@@ -384,19 +385,48 @@ end
             )
             @test !any(t -> t === Core.Box, ci_off.first.slottypes)
             @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_off.first.code)
-            ci_loop = only(
+            ci_loop_ram = only(
                 code_typed(
                     MPSKitTaSK._run_lanczos_offloaded_loop!,
                     (
                         typeof(op), typeof(phi_norm_h), typeof(phi_norm_h), Float64,
                         Vector{Float64}, Vector{Float64}, Vector{Vector{Vector{ComplexF64}}},
-                        Vector{Vector{ComplexF64}}, Vector{ComplexF64}, typeof(alg_sc), Float64,
-                        MPSKitTaSK._MGSStyle, Bool,
+                        Nothing, Vector{Vector{ComplexF64}}, Vector{ComplexF64}, typeof(alg_sc), Float64,
+                        MPSKitTaSK._MGSStyle, Bool, Nothing, Nothing, Nothing, Int, UInt64, Nothing, Int,
+                        Vector{Int}, Bool, Float64, ComplexF64,
                     ),
                 )
             )
-            @test !any(t -> t === Core.Box, ci_loop.first.slottypes)
-            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_loop.first.code)
+            @test !any(t -> t === Core.Box, ci_loop_ram.first.slottypes)
+            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_loop_ram.first.code)
+            ci_loop_disk = only(
+                code_typed(
+                    MPSKitTaSK._run_lanczos_offloaded_loop!,
+                    (
+                        typeof(op), typeof(phi_norm_h), typeof(phi_norm_h), Float64,
+                        Vector{Float64}, Vector{Float64}, MPSKitTaSK._DiskBasisStore{ComplexF64},
+                        Vector{Vector{ComplexF64}}, Nothing, Vector{ComplexF64}, typeof(alg_sc), Float64,
+                        MPSKitTaSK._MGSStyle, Bool, String, Nothing, String, Int, UInt64, Nothing, Int,
+                        Vector{Int}, Bool, Float64, ComplexF64,
+                    ),
+                )
+            )
+            @test !any(t -> t === Core.Box, ci_loop_disk.first.slottypes)
+            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_loop_disk.first.code)
+            ci_core_disk = only(
+                code_typed(
+                    MPSKitTaSK._task_lanczos_offloaded_core,
+                    (
+                        typeof(op), typeof(phi_norm_h), typeof(phi_norm_h), Float64,
+                        Vector{Float64}, Vector{Float64}, MPSKitTaSK._DiskBasisStore{ComplexF64},
+                        Vector{Vector{ComplexF64}}, Nothing, typeof(alg_sc), Float64,
+                        MPSKitTaSK._MGSStyle, Bool, Float64, ComplexF64, Bool,
+                        String, Nothing, String, Int, UInt64, Nothing, Int, Vector{Int}, Bool, Bool,
+                    ),
+                )
+            )
+            @test !any(t -> t === Core.Box, ci_core_disk.first.slottypes)
+            @test !any(s -> s isa Expr && any(a -> a === Core.Box, s.args), ci_core_disk.first.code)
         end
     end
 
@@ -540,5 +570,610 @@ end
         )
         _assert_task_parity(res_dev_reuse, res_cpu; atol = 1.0e-12)
         @test _MOCK_DEV_ALLOCS[] <= (k_steps + max(0, k_steps - 1)) * n_sites
+    end
+
+    @testset "Disk-backed V_host, on_step callback, and resumable mid-Krylov checkpointing" begin
+        function _assert_bit_exact(a::TaSKResult, b::TaSKResult)
+            @test a.energies == b.energies
+            @test a.weights == b.weights
+            @test diag(a.T_kr) == diag(b.T_kr)
+            if length(a.energies) > 1
+                @test diag(a.T_kr, 1) == diag(b.T_kr, 1)
+            end
+            @test a.b0 == b.b0
+            @test a.expval == b.expval
+            return nothing
+        end
+
+        E = MPSKit.effective_excitation_renormalization_energy(H_su2, qp_su2, envs_su2, envs_su2)
+        H_eff = MPSKit.EffectiveExcitationHamiltonian(H_su2, envs_su2, envs_su2, E)
+        op_cpu = MPSKitTaSK._ExcitationOp(H_eff, alg.alg_environments, MPSKitTaSK._effective_backend(alg.backend, qp_su2))
+        op_dev = _MockDeviceOp(op_cpu, qp_su2)
+        qp_dev = _to_mock_device(qp_su2)
+        n0_d = MPSKitTaSK._qp_norm(qp_dev)
+        phi_norm_d = rmul!(copy(qp_dev), inv(n0_d))
+        n_sites = length(qp_dev.Xs)
+
+        orths = (
+            KrylovKit.ModifiedGramSchmidt2(),
+            KrylovKit.ClassicalGramSchmidt2(),
+            KrylovKit.ModifiedGramSchmidtIR(),
+            KrylovKit.ClassicalGramSchmidtIR(),
+            KrylovKit.ModifiedGramSchmidt(),
+            KrylovKit.ClassicalGramSchmidt(),
+        )
+
+        @testset "Bit-exact disk_basis parity across all orthogonalizers & store_basis" begin
+            for orth in orths
+                alg_o = TaSK(; krylovdim = 12, tol = 1.0e-12, verbosity = 0, orth = orth)
+                res_ram_st = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_o, alg_o.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true
+                )
+                res_ram_ns = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_o, alg_o.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false
+                )
+
+                # Temp dir auto-cleanup when basis_dir === nothing
+                seen_temp_dirs = String[]
+                res_disk_st = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_o, alg_o.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                    disk_basis = true,
+                    on_step = info -> push!(seen_temp_dirs, info.basis_dir),
+                )
+                _assert_bit_exact(res_disk_st, res_ram_st)
+                @test length(res_disk_st.basis) == length(res_ram_st.basis)
+                @test all(norm(a - b) == 0.0 for (a, b) in zip(res_disk_st.basis, res_ram_st.basis))
+                @test !isempty(seen_temp_dirs) && !isdir(first(seen_temp_dirs))
+
+                # Explicit basis_dir preserved on exit with v_0001.bin..
+                mktempdir() do parent_dir
+                    bdir = joinpath(parent_dir, "explicit_basis")
+                    res_disk_ns = MPSKitTaSK._task_lanczos_offloaded(
+                        op_dev, copy(phi_norm_d), alg_o, alg_o.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                        basis_dir = bdir,
+                    )
+                    _assert_bit_exact(res_disk_ns, res_ram_ns)
+                    @test isempty(res_disk_ns.basis)
+                    @test isdir(bdir)
+                    @test isfile(joinpath(bdir, "v_0001.bin"))
+                    if orth isa KrylovKit.Reorthogonalizer
+                        for j in 1:length(res_disk_ns.energies)
+                            @test isfile(joinpath(bdir, "v_$(lpad(j, 4, '0')).bin"))
+                        end
+                    end
+                end
+            end
+
+            # Public task_lanczos & task_spectrum forwarding with disk_basis/basis_dir on CPU host QP
+            alg_pub = TaSK(; krylovdim = 10, tol = 1.0e-12, verbosity = 0)
+            res_pub_ref = task_lanczos(H_su2, qp_su2, alg_pub, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, store_basis = true)
+            mktempdir() do bdir
+                res_pub_disk = task_lanczos(
+                    H_su2, qp_su2, alg_pub, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, store_basis = true, offload_basis = true, basis_dir = bdir,
+                )
+                _assert_task_parity(res_pub_disk, res_pub_ref; atol = 1.0e-12)
+                @test isfile(joinpath(bdir, "v_0001.bin"))
+                @test isfile(joinpath(bdir, "v_$(lpad(length(res_pub_disk.energies), 4, '0')).bin"))
+            end
+            res_spec_ref = task_spectrum(H_su2, S_su2, gs_su2, k, alg_pub; envs = envs_su2)
+            res_spec_disk = task_spectrum(H_su2, S_su2, gs_su2, k, alg_pub; envs = envs_su2, offload_basis = true, disk_basis = true)
+            _assert_task_parity(res_spec_disk, res_spec_ref; atol = 1.0e-12)
+        end
+
+        @testset "O(1) host RAM & zero-alloc _read_basis_into! + 2-QP device alloc budget" begin
+            alg_m = TaSK(; krylovdim = 10, tol = 1.0e-12, verbosity = 0)
+            _reset_mock_counters!()
+            res_disk = MPSKitTaSK._task_lanczos_offloaded(
+                op_dev, copy(phi_norm_d), alg_m, alg_m.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                disk_basis = true,
+            )
+            k_steps = length(res_disk.energies)
+            # Same 2-QP device allocation bound as in-RAM offload_basis (no extra GPU buffers!)
+            @test _MOCK_DEV_ALLOCS[] <= (1 + k_steps + max(0, k_steps - 1)) * n_sites
+
+            # Verify _read_basis_into! reuses a single pre-allocated host buffer without vector allocations
+            mktempdir() do bdir
+                lens = MPSKitTaSK._qp_site_lengths(qp_su2)
+                store = MPSKitTaSK._DiskBasisStore{ComplexF64}(bdir, lens)
+                buf = MPSKitTaSK._alloc_host_xs_buf(qp_su2)
+                MPSKitTaSK._offload_xs_into_host!(buf, qp_su2)
+                push!(store, buf)
+                @test length(store) == 1
+                read_buf = MPSKitTaSK._alloc_host_xs_buf(qp_su2)
+                ptrs_before = [pointer(v) for v in read_buf]
+                MPSKitTaSK._read_basis_into!(read_buf, store, 1)
+                @test [pointer(v) for v in read_buf] == ptrs_before
+                @test all(read_buf[i] == buf[i] for i in eachindex(buf))
+            end
+        end
+
+        @testset "on_step callback contract (steps 1..m, unnormalized w_dev, manual save/load)" begin
+            alg_cb = TaSK(; krylovdim = 8, tol = 1.0e-12, verbosity = 0)
+            steps = Any[]
+            mktempdir() do bdir
+                res_cb = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_cb, alg_cb.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    basis_dir = bdir,
+                    on_step = function (info)
+                        w_norm = MPSKitTaSK._qp_norm(info.w_dev)
+                        v_norm = MPSKitTaSK._qp_norm(info.v_dev)
+                        push!(steps, (;
+                            k = info.k,
+                            krylovdim = info.krylovdim,
+                            alpha = info.alpha,
+                            beta = info.beta,
+                            w1 = info.w1,
+                            basis_dir = info.basis_dir,
+                            v_file = info.v_file,
+                            converged = info.converged,
+                            w_norm = w_norm,
+                            v_norm = v_norm,
+                        ))
+                    end,
+                )
+                m = length(res_cb.energies)
+                @test length(steps) == m
+                @test [s.k for s in steps] == collect(1:m)
+                @test all(s.krylovdim == 8 for s in steps)
+                @test all(abs(s.v_norm - 1.0) < 1.0e-12 for s in steps)
+                @test all(abs(s.w_norm - s.beta) < 1.0e-12 for s in steps)
+                @test all(s.basis_dir == bdir for s in steps)
+                @test all(isfile(s.v_file) for s in steps)
+                @test all(!s.converged for s in steps[1:(end - 1)])
+                @test steps[end].converged
+            end
+        end
+
+        @testset "Mid-Krylov interrupt (k=5) + resume (k=15) is bit-exact across orthogonalizers" begin
+            for orth in (
+                    KrylovKit.ModifiedGramSchmidt2(),
+                    KrylovKit.ClassicalGramSchmidt2(),
+                    KrylovKit.ModifiedGramSchmidtIR(),
+                    KrylovKit.ModifiedGramSchmidt(),
+                )
+                alg_full = TaSK(; krylovdim = 15, tol = 1.0e-12, verbosity = 0, orth = orth)
+                alg_part = TaSK(; krylovdim = 5, tol = 1.0e-12, verbosity = 0, orth = orth)
+
+                res_full = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_full, alg_full.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                    disk_basis = true,
+                )
+
+                mktempdir() do ckpt_dir
+                    ckpt_events_1 = Any[]
+                    res_part = MPSKitTaSK._task_lanczos_offloaded(
+                        op_dev, copy(phi_norm_d), alg_part, alg_part.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                        checkpoint_dir = ckpt_dir,
+                        checkpoint_every = 3,
+                        on_checkpoint = ev -> push!(ckpt_events_1, ev),
+                    )
+                    @test length(res_part.energies) == 5
+                    # checkpoint_every = 3 saves at k=3 and at final step k=5
+                    @test [e.k for e in ckpt_events_1] == [3, 5]
+                    @test length(ckpt_events_1[1].new_v_files) == 3
+                    @test basename.(ckpt_events_1[1].new_v_files) == ["v_0001.bin", "v_0002.bin", "v_0003.bin"]
+                    @test basename.(ckpt_events_1[2].new_v_files) == ["v_0004.bin", "v_0005.bin"]
+                    @test basename(ckpt_events_1[1].w_file) == "w_0003.bin"
+                    @test basename(ckpt_events_1[2].w_file) == "w_0005.bin"
+                    @test !isfile(joinpath(ckpt_dir, "w_0003.bin"))
+                    @test isfile(joinpath(ckpt_dir, "w_0005.bin"))
+                    @test isfile(joinpath(ckpt_dir, "lanczos_state.bin"))
+
+                    # Drop corrupt/truncated stray .tmp files into ckpt_dir — resume must ignore them cleanly
+                    write(joinpath(ckpt_dir, "v_0006.bin.tmp.99999"), UInt8[0x01, 0x02, 0x03])
+                    write(joinpath(ckpt_dir, "lanczos_state.bin.tmp.99999"), UInt8[0x00])
+
+                    # Count op calls during resume: must be exactly (15 - 5) == 10 (skips step 1..5!)
+                    op_calls = Ref(0)
+                    counting_op = function (x)
+                        op_calls[] += 1
+                        return op_dev(x)
+                    end
+                    ckpt_events_2 = Any[]
+                    res_resumed = MPSKitTaSK._task_lanczos_offloaded(
+                        counting_op, copy(phi_norm_d), alg_full, alg_full.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                        checkpoint_dir = ckpt_dir,
+                        checkpoint_every = 3,
+                        on_checkpoint = ev -> push!(ckpt_events_2, ev),
+                    )
+                    m_full = length(res_full.energies)
+                    @test op_calls[] == m_full - 5
+                    _assert_bit_exact(res_resumed, res_full)
+                    @test length(res_resumed.basis) == length(res_full.basis)
+                    @test all(norm(a - b) == 0.0 for (a, b) in zip(res_resumed.basis, res_full.basis))
+                    expected_ckpts_2 = sort!(unique!([filter(j -> j % 3 == 0, 6:m_full); m_full]))
+                    @test [e.k for e in ckpt_events_2] == expected_ckpts_2
+                    @test basename.(ckpt_events_2[1].new_v_files) == ["v_0006.bin"]
+                    if length(ckpt_events_2) >= 2 && ckpt_events_2[2].k == 9
+                        @test basename.(ckpt_events_2[2].new_v_files) == ["v_0007.bin", "v_0008.bin", "v_0009.bin"]
+                    end
+
+                    # Resuming when k >= alg.krylovdim does 0 op(v) calls and returns bit-exact result!
+                    op_calls[] = 0
+                    res_already_done = MPSKitTaSK._task_lanczos_offloaded(
+                        counting_op, copy(phi_norm_d), alg_full, alg_full.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                        checkpoint_dir = ckpt_dir,
+                        checkpoint_every = 3,
+                    )
+                    @test op_calls[] == 0
+                    _assert_bit_exact(res_already_done, res_full)
+                end
+            end
+
+            # Resume via public task_lanczos on host QP (end-to-end)
+            alg_pub_part = TaSK(; krylovdim = 5, tol = 1.0e-12, verbosity = 0)
+            alg_pub_full = TaSK(; krylovdim = 12, tol = 1.0e-12, verbosity = 0)
+            res_pub_full = task_lanczos(
+                H_su2, qp_su2, alg_pub_full, envs_su2, envs_su2;
+                b0 = b0_su2, expval = ev_su2, offload_basis = true, disk_basis = true,
+            )
+            mktempdir() do ckpt_dir
+                task_lanczos(
+                    H_su2, qp_su2, alg_pub_part, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = true,
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 2,
+                )
+                res_pub_resumed = task_lanczos(
+                    H_su2, qp_su2, alg_pub_full, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = true,
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 2,
+                )
+                _assert_bit_exact(res_pub_resumed, res_pub_full)
+            end
+        end
+
+        @testset "Manual save_lanczos_checkpoint / load_lanczos_checkpoint & fail-closed validation" begin
+            alg_v = TaSK(; krylovdim = 6, tol = 1.0e-12, verbosity = 0)
+            mktempdir() do ckpt_dir
+                # Save via on_step + save_lanczos_checkpoint at step 4
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), TaSK(; krylovdim = 4, tol = 1.0e-12, verbosity = 0),
+                    1.0e-12, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    basis_dir = ckpt_dir,
+                    on_step = info -> info.k == 4 && save_lanczos_checkpoint(ckpt_dir, info),
+                )
+                ckpt = load_lanczos_checkpoint(ckpt_dir)
+                @test ckpt.k == 4
+                @test ckpt.eltype === ComplexF64
+                @test ckpt.n_sites == n_sites
+
+                # Resuming from manually saved checkpoint matches uninterrupted krylovdim = 6 bit-for-bit
+                res_ref6 = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_v, alg_v.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    disk_basis = true,
+                )
+                res_man6 = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_v, alg_v.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir,
+                )
+                _assert_bit_exact(res_man6, res_ref6)
+
+                # Fail closed on orthogonalizer mismatch
+                alg_wrong_orth = TaSK(; krylovdim = 6, tol = 1.0e-12, verbosity = 0, orth = KrylovKit.ClassicalGramSchmidt2())
+                @test_throws ArgumentError MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_wrong_orth, 1.0e-12, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir,
+                )
+
+                # Fail closed on b0 mismatch
+                @test_throws ArgumentError MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_v, 1.0e-12, (b0_su2 * n0_d) + 1.0, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir,
+                )
+
+                # Fail closed on eltype mismatch (Float32 QP vs ComplexF64 checkpoint)
+                H32 = heisenberg_XXX(ComplexF32, Trivial, FiniteChain(4); spin = 1 // 2)
+                gs32 = FiniteMPS(rand, ComplexF32, 4, physicalspace(H32, 1), ℂ^2)
+                normalize!(gs32)
+                qp32, _, _ = project_tangent(S_z(ComplexF32, Trivial; spin = 1 // 2), 2, gs32)
+                @test_throws ArgumentError MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, qp32, alg_v, 1.0e-12, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir,
+                )
+
+                # Fail closed on truncated/corrupt vector file
+                open(joinpath(ckpt_dir, "v_0002.bin"), "w") do io
+                    write(io, UInt8[0x4d, 0x4b, 0x54, 0x56, 0x01])
+                end
+                @test_throws ArgumentError load_lanczos_checkpoint(ckpt_dir)
+
+                # Fail closed on corrupt state file
+                open(joinpath(ckpt_dir, "lanczos_state.bin"), "w") do io
+                    write(io, UInt8[0x00, 0x01, 0x02])
+                end
+                @test_throws ArgumentError load_lanczos_checkpoint(ckpt_dir)
+            end
+
+            # Resume after breakdown (β < tol_eff): 0 extra op(v) calls
+            H4 = heisenberg_XXX(ComplexF64, Trivial, FiniteChain(4); spin = 1 // 2)
+            gs4 = FiniteMPS(rand, ComplexF64, 4, physicalspace(H4, 1), ℂ^2)
+            normalize!(gs4)
+            envs4 = MPSKit.environments(gs4, H4, gs4)
+            S4, = spin_probe(Trivial; spin = 1 // 2)
+            qp4, b0_4, ev_4 = project_tangent(S4, 2, gs4)
+            E4 = MPSKit.effective_excitation_renormalization_energy(H4, qp4, envs4, envs4)
+            H_eff4 = MPSKit.EffectiveExcitationHamiltonian(H4, envs4, envs4, E4)
+            alg_bd = TaSK(; krylovdim = 40, tol = 1.0e-12, verbosity = 0)
+            op4 = MPSKitTaSK._ExcitationOp(H_eff4, alg_bd.alg_environments, MPSKitTaSK._effective_backend(alg_bd.backend, qp4))
+            n0_4 = MPSKitTaSK._qp_norm(qp4)
+            phi_norm4 = rmul!(copy(qp4), inv(n0_4))
+            mktempdir() do ckpt_dir
+                res_bd1 = MPSKitTaSK._task_lanczos_offloaded(
+                    op4, copy(phi_norm4), alg_bd, alg_bd.tol, b0_4 * n0_4, ComplexF64(ev_4), true;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5,
+                )
+                @test length(res_bd1.energies) < 40
+                op_calls = Ref(0)
+                res_bd2 = MPSKitTaSK._task_lanczos_offloaded(
+                    x -> (op_calls[] += 1; op4(x)),
+                    copy(phi_norm4), alg_bd, alg_bd.tol, b0_4 * n0_4, ComplexF64(ev_4), true;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5,
+                )
+                @test op_calls[] == 0
+                _assert_bit_exact(res_bd2, res_bd1)
+            end
+        end
+
+        @testset "Goldfish hardening: crash atomicity, key/v1 guards, immutability, footguns, OOM bounds, promotion" begin
+            alg_5 = TaSK(; krylovdim = 5, tol = 1.0e-12, verbosity = 0)
+            alg_12 = TaSK(; krylovdim = 12, tol = 1.0e-12, verbosity = 0)
+            res_ref_12 = MPSKitTaSK._task_lanczos_offloaded(
+                op_dev, copy(phi_norm_d), alg_12, alg_12.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                disk_basis = true,
+            )
+
+            # 1. Preemption crash simulation: stale future w_0008.bin + v_0006.bin + v_0007.bin
+            #    left behind without updating lanczos_state.bin (still committed at k=5).
+            mktempdir() do ckpt_dir
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_5, alg_5.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5,
+                )
+                @test isfile(joinpath(ckpt_dir, "w_0005.bin"))
+                # Simulate mid-checkpoint crash at k=8 before lanczos_state.bin was renamed
+                write(joinpath(ckpt_dir, "w_0008.bin"), UInt8[0xde, 0xad, 0xbe, 0xef])
+                write(joinpath(ckpt_dir, "v_0006.bin"), UInt8[0x01, 0x02, 0x03])
+                write(joinpath(ckpt_dir, "v_0007.bin"), UInt8[0x04, 0x05, 0x06])
+
+                ckpt_loaded = load_lanczos_checkpoint(ckpt_dir)
+                @test ckpt_loaded.k == 5
+                @test basename(ckpt_loaded.w_file) == "w_0005.bin"
+
+                res_crash_resume = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_12, alg_12.tol, b0_su2 * n0_d, ComplexF64(ev_su2), true;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 3,
+                )
+                _assert_bit_exact(res_crash_resume, res_ref_12)
+                # Stale w_0005.bin and w_0008.bin pruned after next committed checkpoint
+                w_files = filter(f -> startswith(f, "w_") && endswith(f, ".bin"), readdir(ckpt_dir))
+                @test w_files == ["w_$(lpad(length(res_ref_12.energies), 4, '0')).bin"]
+            end
+
+            # 2. Fail-closed checkpoint_key mismatch AND v_0001.bin vs phi_norm mismatch
+            mktempdir() do ckpt_dir
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_5, alg_5.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5, checkpoint_key = UInt64(1),
+                )
+                # Mismatched checkpoint_key throws ArgumentError
+                @test_throws ArgumentError MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_12, alg_12.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5, checkpoint_key = UInt64(2),
+                )
+                # Matching checkpoint_key resumes cleanly
+                res_key_ok = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_12, alg_12.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5, checkpoint_key = UInt64(1),
+                )
+                _assert_bit_exact(res_key_ok, res_ref_12)
+            end
+
+            mktempdir() do ckpt_dir
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_5, alg_5.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5,
+                )
+                # Different initial vector with identical (b0, expval, site_lengths, eltype, orth, key=0)
+                phi_other = copy(phi_norm_d)
+                rmul!(phi_other, -1.0)
+                @test_throws ArgumentError MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, phi_other, alg_12, alg_12.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 5,
+                )
+            end
+
+            # 3. Callback snapshot immutability (on_step & on_checkpoint)
+            mktempdir() do ckpt_dir
+                step_events = Any[]
+                ckpt_events = Any[]
+                res_imm = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), TaSK(; krylovdim = 7, tol = 1.0e-12, verbosity = 0),
+                    1.0e-12, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 2,
+                    on_step = e -> push!(step_events, e),
+                    on_checkpoint = e -> push!(ckpt_events, e),
+                )
+                @test length(step_events) == length(res_imm.energies)
+                @test all(length(e.alphas) == e.k && length(e.betas) == e.k for e in step_events)
+                @test all(e.alphas[end] == e.alpha && e.betas[end] == e.beta for e in step_events)
+                @test [e.k for e in ckpt_events] == [2, 4, 6, 7]
+                @test all(length(e.alphas) == e.k && length(e.betas) == e.k for e in ckpt_events)
+                @test all(e.betas[end] == e.beta for e in ckpt_events)
+            end
+
+            # 4. Footgun guards: disk_basis/basis_dir require offload_basis=true;
+            #    checkpoint_dir without checkpoint_every defaults to 1 and auto-resumes.
+            alg_fg = TaSK(; krylovdim = 4, tol = 1.0e-12, verbosity = 0)
+            @test_throws ArgumentError task_lanczos(
+                H_su2, qp_su2, alg_fg, envs_su2, envs_su2;
+                b0 = b0_su2, expval = ev_su2, offload_basis = false, disk_basis = true,
+            )
+            mktempdir() do d
+                @test_throws ArgumentError task_lanczos(
+                    H_su2, qp_su2, alg_fg, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = false, basis_dir = d,
+                )
+                @test_throws ArgumentError task_spectrum(
+                    H_su2, S_su2, gs_su2, k, alg_fg;
+                    envs = envs_su2, offload_basis = false, disk_basis = true,
+                )
+                @test_throws ArgumentError task_spectrum(
+                    H_su2, S_su2, gs_su2, k, alg_fg;
+                    envs = envs_su2, offload_basis = false, basis_dir = d,
+                )
+            end
+            mktempdir() do ckpt_dir
+                ev_default = Any[]
+                task_lanczos(
+                    H_su2, qp_su2, alg_fg, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = true,
+                    checkpoint_dir = ckpt_dir,
+                    on_checkpoint = e -> push!(ev_default, e),
+                )
+                @test [e.k for e in ev_default] == [1, 2, 3, 4]
+                @test isfile(joinpath(ckpt_dir, "lanczos_state.bin"))
+                @test isfile(joinpath(ckpt_dir, "w_0004.bin"))
+                # Resume to krylovdim=8 without passing checkpoint_every -> defaults to 1 and matches
+                alg_fg8 = TaSK(; krylovdim = 8, tol = 1.0e-12, verbosity = 0)
+                res_fg8_ref = task_lanczos(
+                    H_su2, qp_su2, alg_fg8, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = true, disk_basis = true,
+                )
+                res_fg8 = task_lanczos(
+                    H_su2, qp_su2, alg_fg8, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, offload_basis = true,
+                    checkpoint_dir = ckpt_dir,
+                )
+                _assert_bit_exact(res_fg8, res_fg8_ref)
+            end
+
+            # 5. Truncated resume (ckpt.k = 6, resume with krylovdim = 1, store_basis = false):
+            #    returned phi0 must match V[1] (NOT V[6]).
+            mktempdir() do ckpt_dir
+                alg_6 = TaSK(; krylovdim = 6, tol = 1.0e-12, verbosity = 0)
+                alg_1 = TaSK(; krylovdim = 1, tol = 1.0e-12, verbosity = 0)
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_6, alg_6.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 6,
+                )
+                res_trunc = MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_1, alg_1.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    checkpoint_dir = ckpt_dir,
+                )
+                @test length(res_trunc.energies) == 1
+                @test norm(res_trunc.phi0 - phi_norm_d) < 1.0e-12
+            end
+
+            # 6. Corrupt binary headers with huge n_sites or huge k throw ArgumentError (NOT OutOfMemoryError)
+            mktempdir() do bad_dir
+                huge_n = Int64(typemax(Int64) ÷ 16)
+                # Huge n_sites in lanczos_state.bin
+                open(joinpath(bad_dir, "lanczos_state.bin"), "w") do io
+                    write(io, MPSKitTaSK._STATE_MAGIC...)
+                    write(io, MPSKitTaSK._CKPT_FORMAT_VERSION)
+                    write(io, MPSKitTaSK._CKPT_ENDIAN_MARKER)
+                    write(io, MPSKitTaSK._eltype_tag(ComplexF64))
+                    write(io, UInt8(0))
+                    write(io, UInt8(2))
+                    write(io, Float64(0.0))
+                    write(io, UInt64(0))
+                    write(io, huge_n)
+                end
+                @test_throws ArgumentError load_lanczos_checkpoint(bad_dir)
+
+                # Huge k in lanczos_state.bin
+                open(joinpath(bad_dir, "lanczos_state.bin"), "w") do io
+                    write(io, MPSKitTaSK._STATE_MAGIC...)
+                    write(io, MPSKitTaSK._CKPT_FORMAT_VERSION)
+                    write(io, MPSKitTaSK._CKPT_ENDIAN_MARKER)
+                    write(io, MPSKitTaSK._eltype_tag(ComplexF64))
+                    write(io, UInt8(0))
+                    write(io, UInt8(2))
+                    write(io, Float64(0.0))
+                    write(io, UInt64(0))
+                    write(io, Int64(1))
+                    write(io, Int64(4))
+                    write(io, huge_n)
+                end
+                @test_throws ArgumentError load_lanczos_checkpoint(bad_dir)
+
+                # Huge n_sites in a vector file
+                bad_vec = joinpath(bad_dir, "v_0001.bin")
+                open(bad_vec, "w") do io
+                    write(io, MPSKitTaSK._VEC_MAGIC...)
+                    write(io, MPSKitTaSK._CKPT_FORMAT_VERSION)
+                    write(io, MPSKitTaSK._CKPT_ENDIAN_MARKER)
+                    write(io, MPSKitTaSK._eltype_tag(ComplexF64))
+                    write(io, Int64(1))
+                    write(io, huge_n)
+                end
+                dummy_buf = [Vector{ComplexF64}(undef, 4)]
+                @test_throws ArgumentError MPSKitTaSK._read_vec_file_into!(dummy_buf, bad_vec, 1)
+            end
+
+            # 7a. Real -> complex promoted resume test (CPU: Float64 phi0 promoted to ComplexF64 by op)
+            rng_p = MersenneTwister(123)
+            H_real = heisenberg_XXX(Float64, Trivial, FiniteChain(4); spin = 1 // 2)
+            gs_real = FiniteMPS((T, V) -> randn(rng_p, T, V), Float64, 4, physicalspace(H_real, 1), ℂ^2)
+            normalize!(gs_real)
+            H_cplx = complex(H_real)
+            qp_real, b0_r, ev_r = project_tangent(S_z(Float64, Trivial; spin = 1 // 2), 2, gs_real)
+            @test scalartype(qp_real) === Float64
+            qp_cplx_tpl = MPSKitTaSK._promote_qp_to_complex(qp_real, ComplexF64)
+            gs_cplx = qp_cplx_tpl.left_gs
+            envs_rc = MPSKit.environments(gs_cplx, H_cplx, gs_cplx)
+            E_rc = MPSKit.effective_excitation_renormalization_energy(H_cplx, qp_cplx_tpl, envs_rc, envs_rc)
+            H_eff_rc = MPSKit.EffectiveExcitationHamiltonian(H_cplx, envs_rc, envs_rc, E_rc)
+            alg_p4 = TaSK(; krylovdim = 4, tol = 1.0e-12, verbosity = 0)
+            alg_p8 = TaSK(; krylovdim = 8, tol = 1.0e-12, verbosity = 0)
+            op_rc = MPSKitTaSK._ExcitationOp(H_eff_rc, alg_p8.alg_environments, MPSKitTaSK._effective_backend(alg_p8.backend, gs_cplx))
+            op_prom_ckpt = function (x::MPSKit.QP)
+                if scalartype(x) <: Real
+                    xc = MPSKit.LeftGaugedQP(
+                        qp_cplx_tpl.left_gs, qp_cplx_tpl.right_gs, qp_cplx_tpl.VLs,
+                        [TensorMap{ComplexF64}(ComplexF64.(t.data), space(t)) for t in x.Xs], x.momentum,
+                    )
+                    return op_rc(xc)
+                end
+                return op_rc(x)
+            end
+            n0_r = MPSKitTaSK._qp_norm(qp_real)
+            phi_norm_r = rmul!(copy(qp_real), inv(n0_r))
+            res_p_ref = MPSKitTaSK._task_lanczos_offloaded(
+                op_prom_ckpt, copy(phi_norm_r), alg_p8, alg_p8.tol, b0_r * n0_r, ComplexF64(ev_r), true;
+                disk_basis = true,
+            )
+            mktempdir() do ckpt_dir
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_prom_ckpt, copy(phi_norm_r), alg_p4, alg_p4.tol, b0_r * n0_r, ComplexF64(ev_r), false;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 2,
+                )
+                ckpt_p = load_lanczos_checkpoint(ckpt_dir)
+                @test ckpt_p.v_promoted
+                @test ckpt_p.eltype === ComplexF64
+                res_p_resumed = MPSKitTaSK._task_lanczos_offloaded(
+                    op_prom_ckpt, copy(phi_norm_r), alg_p8, alg_p8.tol, b0_r * n0_r, ComplexF64(ev_r), true;
+                    checkpoint_dir = ckpt_dir, checkpoint_every = 2,
+                )
+                _assert_bit_exact(res_p_resumed, res_p_ref)
+                @test scalartype(res_p_resumed.phi0) === ComplexF64
+                @test length(res_p_resumed.basis) == length(res_p_ref.basis)
+                @test all(norm(a - b) == 0.0 for (a, b) in zip(res_p_resumed.basis, res_p_ref.basis))
+            end
+
+            # 7b. on_step.v_file === nothing when !keep_all_host (MGS + store_basis=false + basis_dir)
+            mktempdir() do bdir
+                alg_mgs = TaSK(; krylovdim = 5, tol = 1.0e-12, verbosity = 0, orth = KrylovKit.ModifiedGramSchmidt())
+                v_files_seen = Any[]
+                MPSKitTaSK._task_lanczos_offloaded(
+                    op_dev, copy(phi_norm_d), alg_mgs, alg_mgs.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false;
+                    basis_dir = bdir,
+                    on_step = e -> push!(v_files_seen, e.v_file),
+                )
+                @test length(v_files_seen) == 5
+                @test all(isnothing, v_files_seen)
+            end
+        end
     end
 end

@@ -12,12 +12,22 @@ function task_lanczos(
         envs = gs_envs,
         solver = MPSKit.Defaults.linearsolver,
         store_basis::Bool = true,
-        offload_basis::Bool = false
+        offload_basis::Bool = false,
+        disk_basis::Bool = false,
+        basis_dir::Union{Nothing, AbstractString} = nothing,
+        on_step = nothing,
+        checkpoint_dir::Union{Nothing, AbstractString} = nothing,
+        checkpoint_every::Union{Nothing, Int} = nothing,
+        checkpoint_key::UInt64 = UInt64(0),
+        on_checkpoint = nothing,
     )
     return task_spectrum(
         H, O, gs, alg;
         site = site, momentum = momentum, amplitudes = coeffs, sector = sector,
-        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis
+        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis,
+        disk_basis = disk_basis, basis_dir = basis_dir, on_step = on_step,
+        checkpoint_dir = checkpoint_dir, checkpoint_every = checkpoint_every,
+        checkpoint_key = checkpoint_key, on_checkpoint = on_checkpoint,
     )
 end
 
@@ -42,8 +52,13 @@ end
 Project `O|gs⟩` onto the quasiparticle tangent space of the finite MPS `gs` (at `site`, or summed over the chain at
 `momentum` ∈ 2π/L ℤ; see [`project_tangent`](@ref)) and run the TaSK Lanczos recursion of `H` from it.
 The poles and weights of the spectral function are returned as a [`TaSKResult`](@ref).
-Set `offload_basis = true` to store Krylov basis vectors in host RAM during device-backed (e.g. GPU) runs
-(see [`task_lanczos`](@ref)).
+
+Set `offload_basis = true` to store Krylov basis vectors in host RAM during device-backed (e.g. GPU) runs,
+and combine with `disk_basis = true` / `basis_dir` / `checkpoint_dir` (`checkpoint_every`, `checkpoint_key`,
+`on_step`, `on_checkpoint`) for disk-backed resumable runs (see [`task_lanczos`](@ref)). Pass
+`store_basis = false` for `O(1)` host RAM (otherwise `store_basis = true` materializes all `k` basis vectors
+onto host RAM at return). In `on_step`, `v_dev` and `w_dev` are ephemeral device views valid only during
+the callback invocation.
 """
 function task_spectrum(
         H, O, gs::MPSKit.AbstractMPS, alg::TaSK = TaSK();
@@ -59,7 +74,14 @@ function task_spectrum(
         lenvs = isnothing(envs) ? MPSKit.environments(gs, H, gs) : envs,
         solver = MPSKit.Defaults.linearsolver,
         store_basis::Bool = true,
-        offload_basis::Bool = false
+        offload_basis::Bool = false,
+        disk_basis::Bool = false,
+        basis_dir::Union{Nothing, AbstractString} = nothing,
+        on_step = nothing,
+        checkpoint_dir::Union{Nothing, AbstractString} = nothing,
+        checkpoint_every::Union{Nothing, Int} = nothing,
+        checkpoint_key::UInt64 = UInt64(0),
+        on_checkpoint = nothing,
     )
     amps = !isnothing(amplitudes) ? amplitudes : coeffs
     qp, b0, expval = project_tangent(O, gs; site = pos, k = momentum, amplitudes = amps, sector = sector, left_gs = gs, solver = solver)
@@ -67,7 +89,9 @@ function task_spectrum(
     return task_lanczos(
         H, qp, alg, lenvs, renvs;
         b0 = b0, expval = expval, store_basis = store_basis, offload_basis = offload_basis,
-        reuse_phi0 = true
+        reuse_phi0 = true, disk_basis = disk_basis, basis_dir = basis_dir, on_step = on_step,
+        checkpoint_dir = checkpoint_dir, checkpoint_every = checkpoint_every,
+        checkpoint_key = checkpoint_key, on_checkpoint = on_checkpoint,
     )
 end
 
@@ -93,12 +117,22 @@ function task_spectrum(
         envs = gs_envs,
         solver = MPSKit.Defaults.linearsolver,
         store_basis::Bool = true,
-        offload_basis::Bool = false
+        offload_basis::Bool = false,
+        disk_basis::Bool = false,
+        basis_dir::Union{Nothing, AbstractString} = nothing,
+        on_step = nothing,
+        checkpoint_dir::Union{Nothing, AbstractString} = nothing,
+        checkpoint_every::Union{Nothing, Int} = nothing,
+        checkpoint_key::UInt64 = UInt64(0),
+        on_checkpoint = nothing,
     )
     res = task_spectrum(
         H, O, gs, alg;
         site = site, momentum = momentum, amplitudes = coeffs, sector = sector,
-        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis
+        envs = envs, solver = solver, store_basis = store_basis, offload_basis = offload_basis,
+        disk_basis = disk_basis, basis_dir = basis_dir, on_step = on_step,
+        checkpoint_dir = checkpoint_dir, checkpoint_every = checkpoint_every,
+        checkpoint_key = checkpoint_key, on_checkpoint = on_checkpoint,
     )
     return _broaden_task_result(res, omega_grid; broadening = broadening, eta = eta, sigma = sigma, n_cfe = n_cfe)
 end

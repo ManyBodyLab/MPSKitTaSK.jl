@@ -97,4 +97,115 @@ CUDA.allowscalar(false)
     res_reuse = task_lanczos(H_gpu, qp_mut, alg, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false, offload_basis = true, reuse_phi0 = true)
     @test res_reuse.energies ≈ res_keep.energies atol = 1.0f-5
     @test res_reuse.weights ≈ res_keep.weights atol = 1.0f-5
+
+    @testset "GPU disk_basis + mid-Krylov checkpoint interrupt/resume bit-exact parity & VRAM stability" begin
+        function _assert_bit_exact(a::TaSKResult, b::TaSKResult)
+            @test a.energies == b.energies
+            @test a.weights == b.weights
+            @test diag(a.T_kr) == diag(b.T_kr)
+            if length(a.energies) > 1
+                @test diag(a.T_kr, 1) == diag(b.T_kr, 1)
+            end
+            @test a.b0 == b.b0
+            @test a.expval == b.expval
+            return nothing
+        end
+
+        alg_15 = TaSK(; krylovdim = 15, tol = 1.0e-5, verbosity = 0)
+        alg_5 = TaSK(; krylovdim = 5, tol = 1.0e-5, verbosity = 0)
+
+        res_ram_15 = task_lanczos(H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false, offload_basis = true)
+        res_disk_15 = task_lanczos(
+            H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu;
+            b0, expval = ev, store_basis = false, offload_basis = true, disk_basis = true,
+        )
+        _assert_bit_exact(res_disk_15, res_ram_15)
+
+        res_disk_store = task_lanczos(
+            H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu;
+            b0, expval = ev, store_basis = true, offload_basis = true, disk_basis = true,
+        )
+        _assert_bit_exact(res_disk_store, res_ram_15)
+        @test length(res_disk_store.basis) == length(res_ram_15.energies)
+        @test MPSKitTaSK._is_host_qp(res_disk_store.phi0)
+        @test all(MPSKitTaSK._is_host_qp, res_disk_store.basis)
+
+        # Interrupt at k=5, resume to k=15 on CUDA GPU -> BIT-FOR-BIT IDENTICAL!
+        mktempdir() do ckpt_dir
+            ev1 = Any[]
+            task_lanczos(
+                H_gpu, qp_gpu, alg_5, envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir, checkpoint_every = 3,
+                on_checkpoint = e -> push!(ev1, e),
+            )
+            @test [e.k for e in ev1] == [3, 5]
+            @test all(length(e.alphas) == e.k && length(e.betas) == e.k for e in ev1)
+            @test basename(ev1[1].w_file) == "w_0003.bin"
+            @test basename(ev1[2].w_file) == "w_0005.bin"
+            @test !isfile(joinpath(ckpt_dir, "w_0003.bin"))
+            @test isfile(joinpath(ckpt_dir, "w_0005.bin"))
+            @test isfile(joinpath(ckpt_dir, "lanczos_state.bin"))
+
+            # Simulate crash leaving stale future w_0008.bin before lanczos_state.bin was updated
+            write(joinpath(ckpt_dir, "w_0008.bin"), UInt8[0xde, 0xad, 0xbe, 0xef])
+
+            # Track per-step GPU free memory via on_step to confirm zero sawtooth VRAM drift
+            step_free_bytes = Int[]
+            step_events = Any[]
+            res_resumed = task_lanczos(
+                H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir, checkpoint_every = 3,
+                on_step = function (e)
+                    CUDA.synchronize()
+                    push!(step_free_bytes, Int(CUDA.free_memory()))
+                    push!(step_events, (; k = e.k, alphas = e.alphas, betas = e.betas))
+                end,
+            )
+            _assert_bit_exact(res_resumed, res_ram_15)
+            @test length(step_free_bytes) == 10 # steps 6..15 only!
+            @test all(length(e.alphas) == e.k && length(e.betas) == e.k for e in step_events)
+            # No monotonic VRAM leak across steps 6..15 (free bytes at end within 64 MiB of step 6)
+            @test step_free_bytes[1] - step_free_bytes[end] < 64 * 1024 * 1024
+            # Stale w_0005.bin and w_0008.bin cleaned up after resume checkpoints
+            w_files = filter(f -> startswith(f, "w_") && endswith(f, ".bin"), readdir(ckpt_dir))
+            @test w_files == ["w_0015.bin"]
+
+            # Fail closed on checkpoint_key mismatch and v_0001 mismatch on GPU
+            @test_throws ArgumentError task_lanczos(
+                H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir, checkpoint_key = UInt64(99),
+            )
+            qp_neg = copy(qp_gpu)
+            rmul!(qp_neg, -1.0f0)
+            @test_throws ArgumentError task_lanczos(
+                H_gpu, qp_neg, alg_15, envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir,
+            )
+
+            # Second resume at k=15 executes zero steps and matches bit-for-bit
+            step_count_done = Ref(0)
+            res_done = task_lanczos(
+                H_gpu, qp_gpu, alg_15, envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir, checkpoint_every = 3,
+                on_step = _ -> (step_count_done[] += 1),
+            )
+            @test step_count_done[] == 0
+            _assert_bit_exact(res_done, res_ram_15)
+
+            # Truncated resume (ckpt.k=15, krylovdim=1, store_basis=false) returns V[1] on GPU
+            res_trunc = task_lanczos(
+                H_gpu, qp_gpu, TaSK(; krylovdim = 1, tol = 1.0e-5, verbosity = 0), envs_gpu, envs_gpu;
+                b0, expval = ev, store_basis = false, offload_basis = true,
+                checkpoint_dir = ckpt_dir,
+            )
+            qp_norm_ref = copy(qp_gpu)
+            rmul!(qp_norm_ref, inv(Float32(MPSKitTaSK._qp_norm(qp_norm_ref))))
+            @test norm(res_trunc.phi0 - qp_norm_ref) < 1.0f-5
+        end
+    end
 end
