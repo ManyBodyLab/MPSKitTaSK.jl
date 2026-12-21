@@ -390,8 +390,8 @@ end
                     (
                         typeof(op), typeof(phi_norm_h), typeof(phi_norm_h), Float64,
                         Vector{Float64}, Vector{Float64}, Vector{Vector{Vector{ComplexF64}}},
-                        Vector{ComplexF64}, typeof(alg_sc), Float64,
-                        MPSKitTaSK._MGSStyle, Bool, Bool,
+                        Vector{Vector{ComplexF64}}, Vector{ComplexF64}, typeof(alg_sc), Float64,
+                        MPSKitTaSK._MGSStyle, Bool,
                     ),
                 )
             )
@@ -434,7 +434,7 @@ end
         n0_d = MPSKitTaSK._qp_norm(qp_dev)
         phi_norm_d = rmul!(copy(qp_dev), inv(n0_d))
 
-        # store_basis = false: basis empty, phi0 stays device-backed, single q_dev reused across all steps
+        # store_basis = false: basis empty, phi0 stays device-backed, transient q_dev staged per step & freed before op(v)
         _reset_mock_counters!()
         res_dev_nostore = MPSKitTaSK._task_lanczos_offloaded(
             op_dev, copy(phi_norm_d), alg_d, alg_d.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false
@@ -445,11 +445,16 @@ end
         @test isempty(res_dev_nostore.basis)
         @test !MPSKitTaSK._is_host_qp(res_dev_nostore.phi0)
         @test _MOCK_D2H_COPIES[] == k_steps * n_sites
-        # H2D copies: sum_{k=3..k_steps} (k - 2) * n_sites + (k_steps >= 3 ? n_sites : 0) for returning phi1_dev
-        expected_h2d = (div((k_steps - 2) * (k_steps - 1), 2) + (k_steps >= 3 ? 1 : 0)) * n_sites
+        # H2D copies per step k >= 2:
+        #   - 1 stage of V[k-1] for the 3-term recurrence
+        #   - for k == 2, MGS2 reuses q_dev directly (0 extra stages); for k >= 3, MGS2 stages V[1..k-1]
+        #   - plus 1 final stage of V[1] into v_final when k_steps >= 2
+        expected_h2d_reorth = (k_steps >= 2 ? (k_steps - 1) : 0) +
+            (k_steps >= 3 ? div((k_steps - 1) * k_steps, 2) - 1 : 0)
+        expected_h2d = (expected_h2d_reorth + (k_steps >= 2 ? 1 : 0)) * n_sites
         @test _MOCK_H2D_COPIES[] == expected_h2d
-        # Device allocations: 1 copy of phi_norm_d + k_steps op_dev outputs + AT MOST 1 staging buffer q_dev
-        @test _MOCK_DEV_ALLOCS[] <= (1 + k_steps + (k_steps >= 3 ? 1 : 0)) * n_sites
+        # Device allocations: 1 copy of phi_norm_d + k_steps op_dev outputs + (k_steps - 1) transient q_dev buffers
+        @test _MOCK_DEV_ALLOCS[] <= (1 + k_steps + max(0, k_steps - 1)) * n_sites
         # Exactly 1 norm reduction for β₀ + 1 per Lanczos step (no redundant pre-reorth norm for MGS2)
         @test _MOCK_NORM_CALLS[] == (1 + k_steps) * n_sites
 
@@ -495,7 +500,7 @@ end
         n_gs_tensors = count(!ismissing, qp_dev.left_gs.ALs) + count(!ismissing, qp_dev.left_gs.ARs) +
             count(!ismissing, qp_dev.left_gs.ACs) + count(!ismissing, qp_dev.left_gs.Cs)
         @test _MOCK_D2H_COPIES[] == (k_steps + 1) * n_sites + n_gs_tensors
-        @test _MOCK_H2D_COPIES[] == div((k_steps - 2) * (k_steps - 1), 2) * n_sites
+        @test _MOCK_H2D_COPIES[] == expected_h2d_reorth * n_sites
         # Time evolution + indexing work directly on host-offloaded basis in CPU RAM
         ϕt_off = task_time_evolve(res_dev_store, 0.5)
         ϕt_cpu = task_time_evolve(res_cpu, 0.5)
@@ -516,5 +521,24 @@ end
         @test isempty(res_z_nostore.energies)
         @test isempty(res_z_nostore.basis)
         @test !MPSKitTaSK._is_host_qp(res_z_nostore.phi0)
+
+        # reuse_phi0 = false preserves caller's phi0; reuse_phi0 = true matches numerically without extra copy
+        qp_preserve = copy(qp_su2)
+        rmul!(qp_preserve, 2.5)
+        qp_snap = copy(qp_preserve)
+        res_keep = task_lanczos(H_su2, qp_preserve, alg_d, envs_su2, envs_su2; store_basis = false, reuse_phi0 = false)
+        @test norm(qp_preserve - qp_snap) == 0.0
+        qp_reuse = copy(qp_snap)
+        res_reuse = task_lanczos(H_su2, qp_reuse, alg_d, envs_su2, envs_su2; store_basis = false, reuse_phi0 = true)
+        _assert_task_parity(res_reuse, res_keep; atol = 1.0e-12)
+        # Mock device reuse_phi0 = true avoids the initial copy(phi0) allocation
+        _reset_mock_counters!()
+        qp_dev_reuse = copy(phi_norm_d)
+        _reset_mock_counters!()
+        res_dev_reuse = MPSKitTaSK._task_lanczos_offloaded(
+            op_dev, qp_dev_reuse, alg_d, alg_d.tol, b0_su2 * n0_d, ComplexF64(ev_su2), false
+        )
+        _assert_task_parity(res_dev_reuse, res_cpu; atol = 1.0e-12)
+        @test _MOCK_DEV_ALLOCS[] <= (k_steps + max(0, k_steps - 1)) * n_sites
     end
 end

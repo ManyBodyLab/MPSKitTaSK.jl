@@ -66,7 +66,8 @@ function task_spectrum(
     renvs = !MPSKit.istopological(qp) ? lenvs : MPSKit.environments(qp.right_gs, H, qp.right_gs)
     return task_lanczos(
         H, qp, alg, lenvs, renvs;
-        b0 = b0, expval = expval, store_basis = store_basis, offload_basis = offload_basis
+        b0 = b0, expval = expval, store_basis = store_basis, offload_basis = offload_basis,
+        reuse_phi0 = true
     )
 end
 

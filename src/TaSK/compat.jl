@@ -119,6 +119,30 @@ function _stage_host_to_qp!(q_dev::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
     return q_dev
 end
 
+# Deterministic device-memory release for dead GPU tensors and `QP` variational buffers (`Xs` only —
+# never touches shared `left_gs`, `right_gs`, or `VLs`/`VRs`). Uses forked `MPSKit._free_temp_gpu_tensor!`
+# when available so GPU buffers return to CUDA's memory pool immediately without waiting on Julia GC;
+# safe no-op on CPU and on upstream MPSKit without the hook.
+@inline function _free_gpu_tensor!(t)
+    isdefined(MPSKit, :_free_temp_gpu_tensor!) && MPSKit._free_temp_gpu_tensor!(t)
+    return nothing
+end
+
+function _free_qp_xs!(qp::MPSKit.QP)
+    if isdefined(MPSKit, :_free_temp_gpu_tensor!)
+        @inbounds for x in qp.Xs
+            MPSKit._free_temp_gpu_tensor!(x)
+        end
+    end
+    return nothing
+end
+
+# Release `EffectiveExcitationHamiltonian` scratch buffers/caches when supported by MPSKit.
+@inline function _release_excitation_op!(H_eff)
+    isdefined(MPSKit, :release!) && MPSKit.release!(H_eff)
+    return nothing
+end
+
 function _host_xs_from_bufs(template::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
     T_host = _host_tensormap_type(eltype(template.Xs), T)
     Xs_host = Vector{T_host}(undef, length(bufs))

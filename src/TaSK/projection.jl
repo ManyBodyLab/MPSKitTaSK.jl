@@ -162,20 +162,35 @@ function _accumulate_local_projection!(
     ev = istriv ? amp * TC(loc_ev) : zero(TC)
     for (i, Φ) in enumerate(Φs)
         ℓ = s + i - 1
+        Φ_cur = Φ
         if istriv
-            Φ = add!!(Φ, _ensure_gpu_eltype(_with_util(gs.AC[ℓ], Φ), scalartype(Φ)), -loc_ev)
+            Φ_cur = add!!(Φ, _ensure_gpu_eltype(_with_util(gs.AC[ℓ], Φ), scalartype(Φ)), -loc_ev)
+            Φ_cur !== Φ && _free_gpu_tensor!(Φ)
         end
-        ϕ_locs[ℓ] = add!!(ϕ_locs[ℓ], _ensure_gpu_eltype(Φ, TC), amp)
+        Φ_e = _ensure_gpu_eltype(Φ_cur, TC)
+        ϕ_old = ϕ_locs[ℓ]
+        ϕ_new = add!!(ϕ_old, Φ_e, amp)
+        ϕ_new !== ϕ_old && _free_gpu_tensor!(ϕ_old)
+        ϕ_locs[ℓ] = ϕ_new
+        Φ_e !== Φ_cur && _free_gpu_tensor!(Φ_e)
         if ℓ == e
-            J = _contract_left_env(qp.left_gs.AL[ℓ], Φ, backend)
-            J_scaled = scale!!(_ensure_gpu_eltype(J, TC), amp)
+            J = _contract_left_env(qp.left_gs.AL[ℓ], Φ_cur, backend)
+            J_e = _ensure_gpu_eltype(J, TC)
+            J_scaled = scale!!(J_e, amp)
+            J_e !== J && _free_gpu_tensor!(J)
+            J_scaled !== J_e && _free_gpu_tensor!(J_e)
             if has_J[ℓ]
-                Js[ℓ] = add!!(Js[ℓ], J_scaled)
+                J_old = Js[ℓ]
+                J_new = add!!(J_old, J_scaled)
+                J_new !== J_old && _free_gpu_tensor!(J_old)
+                _free_gpu_tensor!(J_scaled)
+                Js[ℓ] = J_new
             else
                 Js[ℓ] = J_scaled
                 has_J[ℓ] = true
             end
         end
+        _free_gpu_tensor!(Φ_cur)
     end
     return ev
 end
@@ -219,21 +234,47 @@ function _project_tangent!(
     if isnothing(ℓ0)
         for ℓ in 1:L
             _set_qp_from_4leg!(qp, ℓ, ϕ_locs[ℓ], backend)
+            _free_gpu_tensor!(ϕ_locs[ℓ])
         end
     else
         for ℓ in 1:(ℓ0 - 1)
             _set_qp_from_4leg!(qp, ℓ, ϕ_locs[ℓ], backend)
+            _free_gpu_tensor!(ϕ_locs[ℓ])
         end
         _set_qp_from_4leg!(qp, ℓ0, ϕ_locs[ℓ0], backend)
+        _free_gpu_tensor!(ϕ_locs[ℓ0])
         Z = Js[ℓ0]
         for ℓ in (ℓ0 + 1):L
             ϕ_prop = _propagate_right(Z, gs.AR[ℓ], backend)
             ϕ_tot = add!!(ϕ_locs[ℓ], ϕ_prop)
             _set_qp_from_4leg!(qp, ℓ, ϕ_tot, backend)
+            _free_gpu_tensor!(ϕ_tot)
+            if ϕ_tot !== ϕ_locs[ℓ]
+                _free_gpu_tensor!(ϕ_locs[ℓ])
+            end
             if ℓ < L
                 Z_prop = _contract_left_env(qp.left_gs.AL[ℓ], ϕ_prop, backend)
-                Z = has_J[ℓ] ? add!!(Js[ℓ], Z_prop) : Z_prop
+                _free_gpu_tensor!(ϕ_prop)
+                _free_gpu_tensor!(Z)
+                if has_J[ℓ]
+                    Z_next = add!!(Js[ℓ], Z_prop)
+                    if Z_next !== Js[ℓ]
+                        _free_gpu_tensor!(Js[ℓ])
+                    end
+                    _free_gpu_tensor!(Z_prop)
+                    Z = Z_next
+                else
+                    Z = Z_prop
+                end
+            else
+                _free_gpu_tensor!(ϕ_prop)
+                _free_gpu_tensor!(Z)
             end
+        end
+    end
+    for ℓ in 1:L
+        if has_J[ℓ] && (isnothing(ℓ0) || ℓ < ℓ0 || ℓ == L)
+            _free_gpu_tensor!(Js[ℓ])
         end
     end
 
