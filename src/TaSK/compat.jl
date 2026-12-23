@@ -181,6 +181,25 @@ end
     return nothing
 end
 
+# Detect optional `storage` keyword support on `EffectiveExcitationHamiltonian` (present on
+# forked MPSKit with disk-backed environments, absent on upstream public MPSKit v0.14.2).
+@inline function _supports_excitation_storage()
+    return hasfield(MPSKit.EffectiveExcitationHamiltonian, :storage) ||
+        any(m -> :storage in Base.kwarg_decl(m), methods(MPSKit.EffectiveExcitationHamiltonian))
+end
+
+@inline function _build_effective_excitation_hamiltonian(
+        H, lenvs, renvs, E, qp_storage = nothing
+    )
+    if !isnothing(qp_storage)
+        if _supports_excitation_storage()
+            return MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage = qp_storage)
+        end
+        @warn "MPSKit.EffectiveExcitationHamiltonian does not support `storage`; ignoring `qp_storage`." maxlog = 1
+    end
+    return MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
+end
+
 function _host_xs_from_bufs(template::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
     T_host = _host_tensormap_type(eltype(template.Xs), T)
     Xs_host = Vector{T_host}(undef, length(bufs))

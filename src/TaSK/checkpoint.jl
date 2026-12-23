@@ -39,6 +39,164 @@ end
 @inline _w_step_path(dir::AbstractString, k::Int) = joinpath(dir, "w_$(lpad(k, 4, '0')).bin")
 @inline _ckpt_state_path(dir::AbstractString) = joinpath(dir, "lanczos_state.bin")
 
+# ---------------------------------------------------------------------------
+# POSIX / tmpfs / gcsfuse filesystem guards (pure mount parser for unit tests)
+# ---------------------------------------------------------------------------
+
+function _unescape_mount_field(s::AbstractString)::String
+    occursin('\\', s) || return String(s)
+    return replace(
+        s,
+        r"\\(040|011|012|134)" => function (m)
+            m == "\\040" && return " "
+            m == "\\011" && return "\t"
+            m == "\\012" && return "\n"
+            return "\\"
+        end,
+    )
+end
+
+_parse_proc_mounts(io::IO) = _parse_proc_mounts(eachline(io))
+function _parse_proc_mounts(lines)
+    entries = Tuple{String, String, String}[]
+    for line in lines
+        parts = split(line)
+        (length(parts) >= 3 && !startswith(parts[1], '#')) || continue
+        source = _unescape_mount_field(parts[1])
+        mnt = _unescape_mount_field(parts[2])
+        fstype = _unescape_mount_field(parts[3])
+        push!(entries, (mnt, source, fstype))
+    end
+    return entries
+end
+
+function _deepest_existing_path(path::AbstractString)::String
+    p = abspath(String(path))
+    while !ispath(p)
+        parent = dirname(p)
+        parent == p && return p
+        p = parent
+    end
+    return try
+        abspath(realpath(p))
+    catch err
+        err isa Union{Base.IOError, SystemError} || rethrow()
+        p
+    end
+end
+
+function _mount_info(
+        path::AbstractString; mounts_path::AbstractString = "/proc/mounts"
+    )::Tuple{String, String}
+    return try
+        isfile(mounts_path) || return ("", "")
+        entries = open(_parse_proc_mounts, mounts_path)
+        realp = _deepest_existing_path(path)
+        realp_cmp = realp == "/" ? "/" : rstrip(realp, '/')
+        best_len = -1
+        best_source = ""
+        best_fstype = ""
+        for (mnt, source, fstype) in entries
+            mnt_cmp = mnt == "/" ? "/" : rstrip(mnt, '/')
+            matched = (mnt_cmp == "/") ||
+                (realp_cmp == mnt_cmp) ||
+                startswith(realp_cmp, mnt_cmp * "/")
+            if matched && length(mnt_cmp) > best_len
+                best_len = length(mnt_cmp)
+                best_source = source
+                best_fstype = fstype
+            end
+        end
+        return (best_source, best_fstype)
+    catch err
+        err isa Union{Base.IOError, SystemError} || rethrow()
+        return ("", "")
+    end
+end
+
+function _is_tmpfs(path::AbstractString; mounts_path::AbstractString = "/proc/mounts")::Bool
+    _, fstype = _mount_info(path; mounts_path = mounts_path)
+    return fstype in ("tmpfs", "ramfs")
+end
+
+function _is_gcsfuse(path::AbstractString; mounts_path::AbstractString = "/proc/mounts")::Bool
+    source, fstype = _mount_info(path; mounts_path = mounts_path)
+    return fstype == "fuse.gcsfuse" ||
+        occursin("gcsfuse", lowercase(fstype)) ||
+        occursin("gcsfuse", lowercase(source))
+end
+
+function _check_local_posix_dir(
+        dir::AbstractString,
+        label::AbstractString;
+        warn_tmpfs::Bool = true,
+        mounts_path::AbstractString = "/proc/mounts",
+    )
+    if _is_gcsfuse(dir; mounts_path = mounts_path)
+        throw(
+            ArgumentError(
+                "$label ($dir) is on a gcsfuse mount; local POSIX filesystem required " *
+                "for atomic fsync+rename and streaming disk_basis."
+            )
+        )
+    end
+    if warn_tmpfs && _is_tmpfs(dir; mounts_path = mounts_path)
+        @warn "$label ($dir) is on RAM-backed tmpfs/ramfs; disk_basis=true will consume host RAM." maxlog = 1
+    end
+    return nothing
+end
+
+function _has_enough_space(dir::AbstractString, min_free_bytes::Int64)::Bool
+    return try
+        Int64(Base.Filesystem.diskstat(dir).available) >= min_free_bytes
+    catch err
+        err isa Union{Base.IOError, SystemError} || rethrow()
+        false
+    end
+end
+
+function _make_basis_tempdir(;
+        min_free_bytes::Int64 = Int64(16) * Int64(1024)^3,
+        mounts_path::AbstractString = "/proc/mounts",
+    )
+    for var in ("MPSKIT_BASIS_DIR", "MPSKITDISK_TMPDIR", "MPSKIT_ENV_DIR")
+        d = get(ENV, var, "")
+        if !isempty(d)
+            _check_local_posix_dir(d, var; warn_tmpfs = true, mounts_path = mounts_path)
+            isdir(d) || mkpath(d)
+            return mktempdir(d; prefix = "mpskittask_basis_")
+        end
+    end
+    t = tempdir()
+    isdir(t) || mkpath(t)
+    if !_is_tmpfs(t; mounts_path = mounts_path) &&
+            !_is_gcsfuse(t; mounts_path = mounts_path) &&
+            _has_enough_space(t, min_free_bytes)
+        return mktempdir(t; prefix = "mpskittask_basis_")
+    end
+    t_cmp = rstrip(abspath(t), '/')
+    for var in ("SCRATCH", "TMPDIR")
+        fb = get(ENV, var, "")
+        isempty(fb) && continue
+        rstrip(abspath(fb), '/') == t_cmp && continue
+        probe = isdir(fb) ? fb : dirname(fb)
+        isdir(probe) || continue
+        if _is_tmpfs(fb; mounts_path = mounts_path) || _is_gcsfuse(fb; mounts_path = mounts_path)
+            continue
+        end
+        _has_enough_space(probe, min_free_bytes) || continue
+        try
+            fb_tmp = joinpath(fb, "tmp_mpskittask_basis")
+            mkpath(fb_tmp)
+            return mktempdir(fb_tmp; prefix = "mpskittask_basis_")
+        catch err
+            err isa Union{Base.IOError, SystemError} || rethrow()
+        end
+    end
+    _check_local_posix_dir(t, "basis_dir"; warn_tmpfs = true, mounts_path = mounts_path)
+    return mktempdir(t; prefix = "mpskittask_basis_")
+end
+
 function _fsync_dir(dir::AbstractString)
     @static if Sys.isunix()
         dfd = ccall(:open, Cint, (Cstring, Cint), String(dir), Base.Filesystem.JL_O_RDONLY)
@@ -409,6 +567,7 @@ function save_lanczos_checkpoint(
         v_promoted = nothing,
         checkpoint_key::Union{Nothing, UInt64} = nothing,
     )
+    _check_local_posix_dir(ckpt_dir, "checkpoint_dir")
     mkpath(ckpt_dir)
     st = pairs(state)
     αs_in = state.alphas
@@ -463,6 +622,7 @@ is missing, truncated, or has a mismatched header. Stale/future `w_*.bin` or `v_
 by an interrupted write are ignored.
 """
 function load_lanczos_checkpoint(ckpt_dir::AbstractString; validate_vectors::Bool = true)
+    _check_local_posix_dir(ckpt_dir, "checkpoint_dir"; warn_tmpfs = false)
     state_file = _ckpt_state_path(ckpt_dir)
     isfile(state_file) || throw(ArgumentError("Checkpoint state file not found: $state_file"))
     fsize = Int64(filesize(state_file))

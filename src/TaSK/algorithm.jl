@@ -73,15 +73,26 @@ delegates directly to the standard `KrylovKit.LanczosIterator` path without extr
   all basis vectors are written to disk (`keep_all_host`), and `nothing` otherwise.
 - `checkpoint_dir::Union{Nothing, AbstractString} = nothing`,
   `checkpoint_every::Union{Nothing, Int} = nothing`, `checkpoint_key::UInt64 = UInt64(0)`,
-  `on_checkpoint = nothing`: enables disk-backed basis storage in `checkpoint_dir` (local POSIX
-  filesystem only, not gcsfuse) and auto-resumes if `lanczos_state.bin` plus
-  `v_0001.bin..v_k.bin` and `w_XXXX.bin` (matching step `k`) exist and match
-  `(checkpoint_key, eltype, n_sites, site_lengths, b0, expval, orth, v_0001 ≈ phi0)` (mismatches
-  throw `ArgumentError`). When `checkpoint_every === nothing`, defaults to `1` if
-  `checkpoint_dir !== nothing` and `0` otherwise; pass `checkpoint_every = 0` explicitly to
-  disable automatic checkpointing (e.g., for manual [`save_lanczos_checkpoint`](@ref) inside
+  `on_checkpoint = nothing`: enables disk-backed offloaded execution in `checkpoint_dir` (even
+  if `offload_basis` is left at its default `false`; local POSIX filesystem only, not gcsfuse)
+  and auto-resumes if `lanczos_state.bin` plus `v_0001.bin..v_k.bin` and `w_XXXX.bin` (matching
+  step `k`) exist and match `(checkpoint_key, eltype, n_sites, site_lengths, b0, expval, orth,
+  v_0001 ≈ phi0)` (mismatches throw `ArgumentError`). When `checkpoint_every === nothing`, defaults
+  to `1` if `checkpoint_dir !== nothing` and `0` otherwise; pass `checkpoint_every = 0` explicitly
+  to disable automatic checkpointing (e.g., for manual [`save_lanczos_checkpoint`](@ref) inside
   `on_step`). When active, atomically writes `w_XXXX.bin`, then `lanczos_state.bin`, prunes older
   `w_*.bin` files, and invokes `on_checkpoint` with fresh `alphas`/`betas` snapshots.
+- `gs_energy = nothing`: optional precomputed excitation renormalization energy (matching
+  `MPSKit.effective_excitation_renormalization_energy`). When provided, skips recomputing `E`.
+- `qp_storage = nothing`: optional environment storage backend forwarded to
+  `MPSKit.EffectiveExcitationHamiltonian(...; storage = qp_storage)` when supported by the
+  installed `MPSKit` version (ignored with a warning on upstream `MPSKit` v0.14).
+
+## Orthogonalizer staging note (3-QP peak VRAM cap)
+On the offloaded path, `ModifiedGramSchmidt2()` (default) requires 1 staging pass over
+`V[1..k-1]` per reorthogonalization step, while `ClassicalGramSchmidt*` variants intentionally
+perform 2 staging passes (inner products, then axpy updates) so that peak device memory remains
+capped at 3 quasiparticle vectors (`v`, `w`, and a single reusable staging buffer `q_dev`).
 """
 function task_lanczos(
         H, phi0::MPSKit.QP, alg::TaSK = TaSK(),
@@ -91,6 +102,8 @@ function task_lanczos(
         envs = gs_envs,
         b0::Real = 1.0,
         expval::Number = 0.0,
+        gs_energy = nothing,
+        qp_storage = nothing,
         store_basis::Bool = true,
         offload_basis::Bool = false,
         reuse_phi0::Bool = false,
@@ -133,8 +146,10 @@ function task_lanczos(
     rmul!(phi_norm, inv(TR(n0)))
     total_b0 = TR(b0 * n0)
 
-    E = MPSKit.effective_excitation_renormalization_energy(H, phi_norm, lenvs, renvs)
-    H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
+    E = isnothing(gs_energy) ?
+        MPSKit.effective_excitation_renormalization_energy(H, phi_norm, lenvs, renvs) :
+        gs_energy
+    H_eff = _build_effective_excitation_hamiltonian(H, lenvs, renvs, E, qp_storage)
     backend_eff = _effective_backend(alg.backend, phi_norm)
     op = _ExcitationOp(H_eff, alg.alg_environments, backend_eff)
     tol_eff = TR === Float64 ? alg.tol : max(alg.tol, Float64(eps(TR)^(3 / 4)))
@@ -261,6 +276,8 @@ function _reorth_pass!(::_MGSStyle, w, V_host, host_buf, q_dev, v, k::Int, s_buf
     return w, sv
 end
 
+# CGS performs 2 staging passes over V[1..k-1] (inner products, then axpy updates) intentionally
+# instead of adding a 4th GPU QP buffer, preserving the 3-QP peak VRAM cap (v, w, q_dev).
 function _reorth_pass!(::_CGSStyle, w, V_host, host_buf, q_dev, v, k::Int, s_buf::Vector)
     resize!(s_buf, k)
     if k == 2
@@ -711,14 +728,16 @@ function _task_lanczos_offloaded(
     use_disk = !isnothing(ckpt_dir) || disk_basis || !isnothing(basis_dir)
     own_temp_dir = use_disk && isnothing(ckpt_dir) && isnothing(basis_dir)
     eff_basis_dir = if !isnothing(ckpt_dir)
+        _check_local_posix_dir(ckpt_dir, "checkpoint_dir")
         mkpath(ckpt_dir)
         ckpt_dir
     elseif !isnothing(basis_dir)
         d = String(basis_dir)
+        _check_local_posix_dir(d, "basis_dir")
         mkpath(d)
         d
     elseif own_temp_dir
-        mktempdir(; prefix = "mpskittask_basis_")
+        _make_basis_tempdir()
     else
         nothing
     end

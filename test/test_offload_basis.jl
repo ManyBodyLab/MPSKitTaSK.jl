@@ -1175,5 +1175,154 @@ end
                 @test all(isnothing, v_files_seen)
             end
         end
+
+        @testset "POSIX / tmpfs / gcsfuse mount guards & _make_basis_tempdir" begin
+            mktempdir() do root
+                # Synthetic /proc/mounts covering root, spaces/tabs/backslashes, tmpfs, ramfs, and gcsfuse variants.
+                mounts_file = joinpath(root, "proc_mounts")
+                existing_posix = joinpath(root, "local_disk")
+                existing_tmpfs = joinpath(root, "ram_tmp")
+                existing_ramfs = joinpath(root, "ram_fs")
+                existing_gcs1 = joinpath(root, "gcs_mount")
+                existing_gcs2 = joinpath(root, "my gcs\\dir")
+                existing_gcs3 = joinpath(root, "src_gcs")
+                for d in (existing_posix, existing_tmpfs, existing_ramfs, existing_gcs1, existing_gcs2, existing_gcs3)
+                    mkpath(d)
+                end
+                enc = s -> replace(replace(replace(replace(s, "\\" => "\\134"), " " => "\\040"), "\t" => "\\011"), "\n" => "\\012")
+                mounts_lines = [
+                    "# comment line",
+                    "malformed",
+                    "/dev/sda1 / ext4 rw 0 0",
+                    "/dev/nvme0n1 $(enc(realpath(existing_posix))) ext4 rw 0 0",
+                    "tmpfs $(enc(realpath(existing_tmpfs))) tmpfs rw 0 0",
+                    "ramfs $(enc(realpath(existing_ramfs))) ramfs rw 0 0",
+                    "bucket-name $(enc(realpath(existing_gcs1))) fuse.gcsfuse rw 0 0",
+                    "bucket-2 $(enc(realpath(existing_gcs2))) fuse.mygcsfuse rw 0 0",
+                    "gcsfuse-src $(enc(realpath(existing_gcs3))) fuse rw 0 0",
+                ]
+                write(mounts_file, join(mounts_lines, "\n") * "\n")
+
+                parsed = MPSKitTaSK._parse_proc_mounts(mounts_lines)
+                @test length(parsed) == 7
+                @test parsed[6][1] == realpath(existing_gcs2)
+                @test MPSKitTaSK._unescape_mount_field("a\\040b\\011c\\012d\\134e") == "a b\tc\nd\\e"
+
+                # Longest-prefix match and deepest-existing-ancestor walk for nonexistent nested paths.
+                nested_posix = joinpath(existing_posix, "does", "not", "exist")
+                nested_tmpfs = joinpath(existing_tmpfs, "sub", "dir")
+                nested_ramfs = joinpath(existing_ramfs, "sub")
+                nested_gcs1 = joinpath(existing_gcs1, "bucket", "ckpt")
+                nested_gcs2 = joinpath(existing_gcs2, "nested")
+                nested_gcs3 = joinpath(existing_gcs3, "nested")
+
+                @test MPSKitTaSK._mount_info(nested_posix; mounts_path = mounts_file) == ("/dev/nvme0n1", "ext4")
+                @test !MPSKitTaSK._is_tmpfs(nested_posix; mounts_path = mounts_file)
+                @test !MPSKitTaSK._is_gcsfuse(nested_posix; mounts_path = mounts_file)
+
+                @test MPSKitTaSK._is_tmpfs(nested_tmpfs; mounts_path = mounts_file)
+                @test !MPSKitTaSK._is_gcsfuse(nested_tmpfs; mounts_path = mounts_file)
+                @test MPSKitTaSK._is_tmpfs(nested_ramfs; mounts_path = mounts_file)
+
+                @test MPSKitTaSK._is_gcsfuse(nested_gcs1; mounts_path = mounts_file)
+                @test MPSKitTaSK._is_gcsfuse(nested_gcs2; mounts_path = mounts_file)
+                @test MPSKitTaSK._is_gcsfuse(nested_gcs3; mounts_path = mounts_file)
+                @test !MPSKitTaSK._is_tmpfs(nested_gcs1; mounts_path = mounts_file)
+
+                # Missing mounts file fails safely (macOS/Windows behavior).
+                @test MPSKitTaSK._mount_info(nested_posix; mounts_path = joinpath(root, "nonexistent_mounts")) == ("", "")
+
+                # _check_local_posix_dir rejects gcsfuse, warns on tmpfs/ramfs, passes silently on POSIX.
+                @test MPSKitTaSK._check_local_posix_dir(nested_posix, "basis_dir"; mounts_path = mounts_file) === nothing
+                @test_throws ArgumentError MPSKitTaSK._check_local_posix_dir(nested_gcs1, "checkpoint_dir"; mounts_path = mounts_file)
+                @test_throws ArgumentError MPSKitTaSK._check_local_posix_dir(nested_gcs2, "basis_dir"; mounts_path = mounts_file)
+                @test_throws ArgumentError MPSKitTaSK._check_local_posix_dir(nested_gcs3, "basis_dir"; mounts_path = mounts_file)
+                @test_logs (:warn, r"tmpfs/ramfs") MPSKitTaSK._check_local_posix_dir(nested_tmpfs, "basis_dir"; mounts_path = mounts_file)
+                @test_logs MPSKitTaSK._check_local_posix_dir(nested_tmpfs, "basis_dir"; warn_tmpfs = false, mounts_path = mounts_file)
+
+                # _make_basis_tempdir ENV precedence: MPSKIT_BASIS_DIR > MPSKITDISK_TMPDIR > MPSKIT_ENV_DIR.
+                d_basis = joinpath(root, "env_basis")
+                d_disk = joinpath(root, "env_disk")
+                d_env = joinpath(root, "env_env")
+                d_scratch = joinpath(root, "env_scratch")
+                mkpath(d_scratch)
+                saved = Dict(k => get(ENV, k, nothing) for k in ("MPSKIT_BASIS_DIR", "MPSKITDISK_TMPDIR", "MPSKIT_ENV_DIR", "SCRATCH", "TMPDIR"))
+                try
+                    for k in keys(saved)
+                        delete!(ENV, k)
+                    end
+                    ENV["MPSKIT_ENV_DIR"] = d_env
+                    p1 = MPSKitTaSK._make_basis_tempdir(; mounts_path = mounts_file)
+                    @test startswith(p1, d_env) && isdir(p1)
+                    rm(p1; recursive = true, force = true)
+
+                    ENV["MPSKITDISK_TMPDIR"] = d_disk
+                    p2 = MPSKitTaSK._make_basis_tempdir(; mounts_path = mounts_file)
+                    @test startswith(p2, d_disk) && isdir(p2)
+                    rm(p2; recursive = true, force = true)
+
+                    ENV["MPSKIT_BASIS_DIR"] = d_basis
+                    p3 = MPSKitTaSK._make_basis_tempdir(; mounts_path = mounts_file)
+                    @test startswith(p3, d_basis) && isdir(p3)
+                    rm(p3; recursive = true, force = true)
+
+                    # Reject gcsfuse explicit ENV dir.
+                    ENV["MPSKIT_BASIS_DIR"] = nested_gcs1
+                    @test_throws ArgumentError MPSKitTaSK._make_basis_tempdir(; mounts_path = mounts_file)
+
+                    # Fallback to SCRATCH when default tempdir has insufficient space.
+                    delete!(ENV, "MPSKIT_BASIS_DIR")
+                    delete!(ENV, "MPSKITDISK_TMPDIR")
+                    delete!(ENV, "MPSKIT_ENV_DIR")
+                    ENV["SCRATCH"] = d_scratch
+                    ENV["TMPDIR"] = existing_tmpfs
+                    p4 = MPSKitTaSK._make_basis_tempdir(; min_free_bytes = Int64(0), mounts_path = mounts_file)
+                    @test startswith(p4, joinpath(d_scratch, "tmp_mpskittask_basis")) && isdir(p4)
+                    rm(p4; recursive = true, force = true)
+
+                    # When SCRATCH is unavailable, fall back to tempdir() (warning if tmpfs).
+                    delete!(ENV, "SCRATCH")
+                    ENV["TMPDIR"] = existing_tmpfs
+                    p5 = @test_logs (:warn, r"tmpfs/ramfs") MPSKitTaSK._make_basis_tempdir(; min_free_bytes = Int64(0), mounts_path = mounts_file)
+                    @test startswith(p5, existing_tmpfs) && isdir(p5)
+                    rm(p5; recursive = true, force = true)
+                finally
+                    for (k, v) in saved
+                        if v === nothing
+                            delete!(ENV, k)
+                        else
+                            ENV[k] = v
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "task_lanczos gs_energy & qp_storage passthrough" begin
+            alg_gs = TaSK(; krylovdim = 8, tol = 1.0e-12, verbosity = 0)
+            n0_q = MPSKitTaSK._qp_norm(qp_su2)
+            phi_q = rmul!(copy(qp_su2), inv(n0_q))
+            E_ref = MPSKit.effective_excitation_renormalization_energy(H_su2, phi_q, envs_su2, envs_su2)
+            res_ref = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2)
+            res_e = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, gs_energy = E_ref)
+            _assert_bit_exact(res_e, res_ref)
+
+            # Passing a shifted gs_energy confirms the override is actually used (shifts energies linearly).
+            E_shifted = E_ref .- 0.25
+            res_shift = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, gs_energy = E_shifted)
+            @test !(res_shift.energies ≈ res_ref.energies)
+
+            if MPSKitTaSK._supports_excitation_storage()
+                st = MPSKit.environment_storage((envs_su2, envs_su2))
+                res_st = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, qp_storage = st)
+                _assert_bit_exact(res_st, res_ref)
+            else
+                res_st = @test_logs (:warn, r"does not support `storage`") task_lanczos(
+                    H_su2, qp_su2, alg_gs, envs_su2, envs_su2;
+                    b0 = b0_su2, expval = ev_su2, qp_storage = :ignored,
+                )
+                _assert_bit_exact(res_st, res_ref)
+            end
+        end
     end
 end
