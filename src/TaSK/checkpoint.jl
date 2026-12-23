@@ -101,7 +101,7 @@ function _mount_info(
             matched = (mnt_cmp == "/") ||
                 (realp_cmp == mnt_cmp) ||
                 startswith(realp_cmp, mnt_cmp * "/")
-            if matched && length(mnt_cmp) > best_len
+            if matched && length(mnt_cmp) >= best_len
                 best_len = length(mnt_cmp)
                 best_source = source
                 best_fstype = fstype
@@ -168,17 +168,19 @@ function _make_basis_tempdir(;
         end
     end
     t = tempdir()
-    isdir(t) || mkpath(t)
     if !_is_tmpfs(t; mounts_path = mounts_path) &&
-            !_is_gcsfuse(t; mounts_path = mounts_path) &&
-            _has_enough_space(t, min_free_bytes)
-        return mktempdir(t; prefix = "mpskittask_basis_")
+            !_is_gcsfuse(t; mounts_path = mounts_path)
+        isdir(t) || mkpath(t)
+        if _has_enough_space(t, min_free_bytes)
+            return mktempdir(t; prefix = "mpskittask_basis_")
+        end
     end
     t_cmp = rstrip(abspath(t), '/')
     for var in ("SCRATCH", "TMPDIR")
-        fb = get(ENV, var, "")
-        isempty(fb) && continue
-        rstrip(abspath(fb), '/') == t_cmp && continue
+        fb_raw = get(ENV, var, "")
+        isempty(fb_raw) && continue
+        fb = abspath(fb_raw)
+        rstrip(fb, '/') == t_cmp && continue
         probe = isdir(fb) ? fb : dirname(fb)
         isdir(probe) || continue
         if _is_tmpfs(fb; mounts_path = mounts_path) || _is_gcsfuse(fb; mounts_path = mounts_path)
@@ -194,6 +196,7 @@ function _make_basis_tempdir(;
         end
     end
     _check_local_posix_dir(t, "basis_dir"; warn_tmpfs = true, mounts_path = mounts_path)
+    isdir(t) || mkpath(t)
     return mktempdir(t; prefix = "mpskittask_basis_")
 end
 

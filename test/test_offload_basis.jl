@@ -1286,6 +1286,15 @@ end
                     p5 = @test_logs (:warn, r"tmpfs/ramfs") MPSKitTaSK._make_basis_tempdir(; min_free_bytes = Int64(0), mounts_path = mounts_file)
                     @test startswith(p5, existing_tmpfs) && isdir(p5)
                     rm(p5; recursive = true, force = true)
+
+                    # Regression (c): nonexistent TMPDIR under gcsfuse falls back to SCRATCH without creating gcsfuse dir.
+                    ENV["SCRATCH"] = d_scratch
+                    ENV["TMPDIR"] = nested_gcs1
+                    @test !ispath(nested_gcs1)
+                    p6 = MPSKitTaSK._make_basis_tempdir(; min_free_bytes = Int64(0), mounts_path = mounts_file)
+                    @test startswith(p6, joinpath(d_scratch, "tmp_mpskittask_basis")) && isdir(p6)
+                    @test !ispath(nested_gcs1)
+                    rm(p6; recursive = true, force = true)
                 finally
                     for (k, v) in saved
                         if v === nothing
@@ -1295,6 +1304,44 @@ end
                         end
                     end
                 end
+
+                # Regression (a): duplicate mountpoint over-mount uses last-match-wins (autofs shadowed by fuse.gcsfuse).
+                overmount_dir = joinpath(root, "auto_gcs")
+                mkpath(overmount_dir)
+                overmount_file = joinpath(root, "proc_mounts_overmount")
+                write(
+                    overmount_file,
+                    join(
+                        [
+                            "/dev/sda1 / ext4 rw 0 0",
+                            "systemd-1 $(enc(realpath(overmount_dir))) autofs rw 0 0",
+                            "my-bucket $(enc(realpath(overmount_dir))) fuse.gcsfuse rw 0 0",
+                        ],
+                        "\n",
+                    ) * "\n",
+                )
+                @test MPSKitTaSK._mount_info(joinpath(overmount_dir, "ckpt"); mounts_path = overmount_file) == ("my-bucket", "fuse.gcsfuse")
+                @test MPSKitTaSK._is_gcsfuse(joinpath(overmount_dir, "ckpt"); mounts_path = overmount_file)
+
+                # Regression (b): prefix-boundary check (`/tmp` mount must NOT match `/tmp2/foo`).
+                prefix_dir = joinpath(root, "tmp")
+                prefix_sib = joinpath(root, "tmp2")
+                mkpath(prefix_dir)
+                mkpath(prefix_sib)
+                prefix_file = joinpath(root, "proc_mounts_prefix")
+                write(
+                    prefix_file,
+                    join(
+                        [
+                            "/dev/sda1 / ext4 rw 0 0",
+                            "tmpfs $(enc(realpath(prefix_dir))) tmpfs rw 0 0",
+                        ],
+                        "\n",
+                    ) * "\n",
+                )
+                @test MPSKitTaSK._is_tmpfs(joinpath(prefix_dir, "foo"); mounts_path = prefix_file)
+                @test !MPSKitTaSK._is_tmpfs(joinpath(prefix_sib, "foo"); mounts_path = prefix_file)
+                @test MPSKitTaSK._mount_info(joinpath(prefix_sib, "foo"); mounts_path = prefix_file) == ("/dev/sda1", "ext4")
             end
         end
 

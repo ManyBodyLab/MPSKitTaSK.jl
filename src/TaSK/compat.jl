@@ -184,7 +184,7 @@ end
 # Detect optional `storage` keyword support on `EffectiveExcitationHamiltonian` (present on
 # forked MPSKit with disk-backed environments, absent on upstream public MPSKit v0.14.2).
 @inline function _supports_excitation_storage()
-    return hasfield(MPSKit.EffectiveExcitationHamiltonian, :storage) ||
+    return hasfield(Base.unwrap_unionall(MPSKit.EffectiveExcitationHamiltonian), :storage) ||
         any(m -> :storage in Base.kwarg_decl(m), methods(MPSKit.EffectiveExcitationHamiltonian))
 end
 
