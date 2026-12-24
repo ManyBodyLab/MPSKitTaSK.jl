@@ -86,6 +86,27 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
 
         explicit_l = KrylovKit.Lanczos(; tol = 1.0e-5)
         @test MPSKitTaSK._effective_integrator(explicit_l, qp32) == explicit_l
+
+        # Custom basis is preserved across _retol and still recognized as default-tol in _effective_integrator
+        custom_basis = KrylovKit.StridedBasisSpec()
+        l_custom = KrylovKit.Lanczos(;
+            tol = integ_l.tol, krylovdim = integ_l.krylovdim, maxiter = integ_l.maxiter,
+            orth = integ_l.orth, eager = integ_l.eager, verbosity = integ_l.verbosity,
+            basis = custom_basis,
+        )
+        a_custom = KrylovKit.Arnoldi(;
+            tol = integ_a.tol, krylovdim = integ_a.krylovdim, maxiter = integ_a.maxiter,
+            orth = integ_a.orth, eager = integ_a.eager, verbosity = integ_a.verbosity,
+            basis = custom_basis,
+        )
+        l_custom32 = MPSKitTaSK._effective_integrator(l_custom, qp32)
+        a_custom32 = MPSKitTaSK._effective_integrator(a_custom, qp32)
+        @test l_custom32.basis === custom_basis
+        @test a_custom32.basis === custom_basis
+        @test l_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test a_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test MPSKitTaSK._retol(l_custom, 1.0e-4).basis === custom_basis
+        @test MPSKitTaSK._retol(a_custom, 1.0e-4).basis === custom_basis
     end
 end
 

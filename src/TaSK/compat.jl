@@ -499,7 +499,13 @@ end
 # to `eps(T)^(3/4)`, matching forked `MPSKit._precision_integrator`.
 function _effective_integrator(integrator, ref)
     t = _ref_tensor(ref)
-    !isnothing(t) && isdefined(MPSKit, :_precision_integrator) && return MPSKit._precision_integrator(integrator, t)
+    if !isnothing(t) && isdefined(MPSKit, :_precision_integrator)
+        res = MPSKit._precision_integrator(integrator, t)
+        if res !== integrator || !(integrator isa Union{KrylovKit.Lanczos, KrylovKit.Arnoldi}) || !hasproperty(integrator, :basis)
+            return res
+        end
+        # Fall through when an older `MPSKit._precision_integrator` did not reset `basis` before `==`.
+    end
     integrator isa Union{KrylovKit.Lanczos, KrylovKit.Arnoldi} || return integrator
     T = real(scalartype(something(t, ref)))
     T === Float64 && return integrator
