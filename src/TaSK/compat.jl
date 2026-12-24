@@ -475,8 +475,25 @@ _match_storage_vec(Ws::AbstractVector, ref::AbstractTensorMap) = map(W -> _match
 @inline _match_dt(dt::Complex, ref) = convert(complex(real(scalartype(ref))), dt)
 @inline _match_dt(dt::Number, ref) = convert(real(scalartype(ref)), dt)
 
-_retol(a::KrylovKit.Lanczos, tol) = KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
-_retol(a::KrylovKit.Arnoldi, tol) = KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
+function _retol(a::KrylovKit.Lanczos, tol)
+    return hasproperty(a, :basis) ?
+        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis) :
+        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
+end
+function _retol(a::KrylovKit.Arnoldi, tol)
+    return hasproperty(a, :basis) ?
+        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis) :
+        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
+end
+
+function _reset_default_basis(a::KrylovKit.Lanczos)
+    return hasproperty(a, :basis) ?
+        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis) : a
+end
+function _reset_default_basis(a::KrylovKit.Arnoldi)
+    return hasproperty(a, :basis) ?
+        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis) : a
+end
 
 # Clamp untouched default Krylov integrators for lower-precision states (e.g. Float32/ComplexF32)
 # to `eps(T)^(3/4)`, matching forked `MPSKit._precision_integrator`.
@@ -487,6 +504,6 @@ function _effective_integrator(integrator, ref)
     T = real(scalartype(something(t, ref)))
     T === Float64 && return integrator
     tol_floor = Float64(eps(T)^(3 / 4))
-    is_default = (integrator == MPSKit.Defaults.alg_expsolve(; ishermitian = integrator isa KrylovKit.Lanczos))
+    is_default = (_reset_default_basis(integrator) == MPSKit.Defaults.alg_expsolve(; ishermitian = integrator isa KrylovKit.Lanczos))
     return (is_default && integrator.tol < tol_floor) ? _retol(integrator, oftype(integrator.tol, tol_floor)) : integrator
 end
