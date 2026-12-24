@@ -13,15 +13,9 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestExtras = "5ed8adda-3752-4e41-b88a-e8b09835ee3a"
 VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 
-[sources]
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "5d57a31"}
-MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "e51c29a"}
-MPSKitTaSK = {path = ".."}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "b757f206"}
-
 [compat]
 Aqua = "0.8"
-KrylovKit = "0.10.6"
+KrylovKit = "0.10"
 LinearAlgebra = "1"
 MPSKit = ">= 0.14"
 MPSKitModels = "0.4"
