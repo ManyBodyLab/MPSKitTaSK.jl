@@ -157,8 +157,12 @@ end
 end
 
 function _free_qp_xs!(qp::MPSKit.QP)
-    @inbounds for x in qp.Xs
-        MPSKit._free_temp_gpu_tensor!(x)
+    if isdefined(MPSKit, :_free_temp_qp_xs!)
+        MPSKit._free_temp_qp_xs!(qp)
+    else
+        @inbounds for x in qp.Xs
+            MPSKit._free_temp_gpu_tensor!(x)
+        end
     end
     return nothing
 end

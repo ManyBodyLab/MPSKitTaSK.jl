@@ -244,4 +244,30 @@ CUDA.allowscalar(false)
         qp_t_hs, _ = MPSKit.timestep(qp_gpu, H_gpu, 0.0f0, 0.05f0, tdvp_hs; gs_envs = envs_gpu)
         @test norm(qp_t_hs - qp_t_def) < 1.0f-4
     end
+
+    @testset "Deterministic _free_qp_xs! on multi-site GPU QP" begin
+        qp_big_L = 4
+        H_big = heisenberg_XXX(ComplexF32, U1Irrep, FiniteChain(qp_big_L); spin = 1 // 2)
+        ψ_big_cpu = FiniteMPS(
+            (T, V) -> rand(rng, T, V), ComplexF32, qp_big_L, physicalspace(H_big, 1),
+            U1Space(0 => 8, 1 // 2 => 8, -1 // 2 => 8, 1 => 4, -1 => 4),
+        )
+        gs_big = adapt(CuArray, ψ_big_cpu)
+        qp_big = LeftGaugedQP(randn, gs_big, gs_big; sector = U1Irrep(0))
+        nonempty = filter(x -> !isempty(x.data), qp_big.Xs)
+        @test length(nonempty) >= 2
+        total_bytes = sum(x -> length(x.data) * sizeof(eltype(x.data)), nonempty)
+        rc = nonempty[1].data.data.rc
+        @test all(x -> x.data.data.rc === rc, nonempty)
+        @test rc.count[] == length(nonempty)
+        CUDA.synchronize()
+        used_before = Int(CUDA.pool_used())
+        MPSKitTaSK._free_qp_xs!(qp_big)
+        CUDA.synchronize()
+        used_after = Int(CUDA.pool_used())
+        @test all(x -> x.data.data.freed, nonempty)
+        @test rc.count[] == 0
+        @test used_before - used_after >= total_bytes
+        MPSKitTaSK._free_qp_xs!(qp_big)
+    end
 end
