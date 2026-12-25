@@ -88,26 +88,123 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
         @test MPSKitTaSK._effective_integrator(explicit_l, qp32) == explicit_l
 
         # Custom basis is preserved across _retol and still recognized as default-tol in _effective_integrator
-        if isdefined(KrylovKit, :StridedBasisSpec)
-            custom_basis = KrylovKit.StridedBasisSpec()
-            l_custom = KrylovKit.Lanczos(;
-                tol = integ_l.tol, krylovdim = integ_l.krylovdim, maxiter = integ_l.maxiter,
-                orth = integ_l.orth, eager = integ_l.eager, verbosity = integ_l.verbosity,
-                basis = custom_basis,
+        custom_basis = KrylovKit.StridedBasisSpec()
+        l_custom = KrylovKit.Lanczos(;
+            tol = integ_l.tol, krylovdim = integ_l.krylovdim, maxiter = integ_l.maxiter,
+            orth = integ_l.orth, eager = integ_l.eager, verbosity = integ_l.verbosity,
+            basis = custom_basis,
+        )
+        a_custom = KrylovKit.Arnoldi(;
+            tol = integ_a.tol, krylovdim = integ_a.krylovdim, maxiter = integ_a.maxiter,
+            orth = integ_a.orth, eager = integ_a.eager, verbosity = integ_a.verbosity,
+            basis = custom_basis,
+        )
+        l_custom32 = MPSKitTaSK._effective_integrator(l_custom, qp32)
+        a_custom32 = MPSKitTaSK._effective_integrator(a_custom, qp32)
+        @test l_custom32.basis === custom_basis
+        @test a_custom32.basis === custom_basis
+        @test l_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test a_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test MPSKitTaSK._retol(l_custom, 1.0e-4).basis === custom_basis
+        @test MPSKitTaSK._retol(a_custom, 1.0e-4).basis === custom_basis
+        @test MPSKitTaSK._reset_default_basis(l_custom).basis === KrylovKit.KrylovDefaults.basis
+        @test MPSKitTaSK._reset_default_basis(a_custom).basis === KrylovKit.KrylovDefaults.basis
+
+        # Storage-driven basis resolution is opt-in (off by default) and preserves explicit basis
+        mktempdir() do tmpdir
+            disk_st = MPSKit.DiskStorage(; dir = tmpdir, threshold = 0)
+            mem_st = MPSKit.MemoryStorage()
+            old_kbs = MPSKit.Defaults.krylov_basis_storage()
+            try
+                MPSKit.Defaults.set_krylov_basis_storage!(false)
+                @test MPSKitTaSK._effective_integrator(integ_l, qp64; storage = disk_st, H = H64).basis isa
+                    KrylovKit.OrthonormalBasisSpec
+                @test MPSKitTaSK._effective_task_basis(KrylovKit.OrthonormalBasisSpec(), disk_st, qp64, H64) isa
+                    KrylovKit.OrthonormalBasisSpec
+
+                MPSKit.Defaults.set_krylov_basis_storage!(true)
+                # MemoryStorage stays OrthonormalBasisSpec; DiskStorage attaches MmapBasisSpec
+                @test MPSKitTaSK._effective_integrator(integ_l, qp64; storage = mem_st, H = H64).basis isa
+                    KrylovKit.OrthonormalBasisSpec
+                integ_disk = MPSKitTaSK._effective_integrator(integ_l, qp32; storage = disk_st, H = H32)
+                @test integ_disk.basis isa MPSKit.MmapBasisSpec
+                @test integ_disk.tol ≈ Float64(eps(Float32)^(3 / 4))
+                # Explicit custom basis is never overridden by storage
+                @test MPSKitTaSK._effective_integrator(l_custom, qp32; storage = disk_st, H = H32).basis ===
+                    custom_basis
+                @test MPSKitTaSK._effective_task_basis(KrylovKit.OrthonormalBasisSpec(), disk_st, qp64, H64) isa
+                    MPSKit.MmapBasisSpec
+                @test MPSKitTaSK._effective_task_basis(custom_basis, disk_st, qp64, H64) === custom_basis
+            finally
+                MPSKit.Defaults.set_krylov_basis_storage!(old_kbs)
+            end
+        end
+    end
+
+    @testset "Pluggable Krylov basis specs through TaSK & TDVP solvers" begin
+        H, gs, envs = finite_heisenberg(U1Irrep)
+        S, _ = spin_probe(U1Irrep; spin = 1 // 2)
+        k = 2π / length(gs)
+        qp, b0, ev = project_tangent(S, gs, k)
+
+        alg_def = TaSK(; krylovdim = 20, verbosity = 0)
+        @test alg_def.basis === KrylovKit.OrthonormalBasisSpec()
+        res_def = task_lanczos(H, qp, alg_def, envs, envs; b0, expval = ev, store_basis = true)
+
+        # StridedBasisSpec through task_lanczos and task_spectrum
+        strided_spec = KrylovKit.StridedBasisSpec()
+        alg_strided = TaSK(; krylovdim = 20, verbosity = 0, basis = strided_spec)
+        @test alg_strided.basis === strided_spec
+        res_strided = task_lanczos(H, qp, alg_strided, envs, envs; b0, expval = ev, store_basis = true)
+        @test res_strided.energies ≈ res_def.energies atol = 1.0e-12
+        @test res_strided.weights ≈ res_def.weights atol = 1.0e-12
+        @test diag(res_strided.T_kr) ≈ diag(res_def.T_kr) atol = 1.0e-12
+        @test diag(res_strided.T_kr, 1) ≈ diag(res_def.T_kr, 1) atol = 1.0e-12
+        @test length(res_strided.basis) == length(res_def.basis)
+
+        spec_strided = task_spectrum(H, S, gs, k, alg_strided; envs = envs)
+        @test spec_strided.energies ≈ res_def.energies atol = 1.0e-12
+        @test spec_strided.weights ≈ res_def.weights atol = 1.0e-12
+
+        # MmapBasisSpec through task_lanczos, TDVP timestep, tdvp_correlator, and opt-in storage
+        mktempdir() do tmpdir
+            mmap_spec = MPSKit.MmapBasisSpec(; dir = tmpdir, threshold = 0)
+            alg_mmap = TaSK(; krylovdim = 20, verbosity = 0, basis = mmap_spec)
+            res_mmap = task_lanczos(H, qp, alg_mmap, envs, envs; b0, expval = ev, store_basis = true)
+            @test res_mmap.energies ≈ res_def.energies atol = 1.0e-12
+            @test res_mmap.weights ≈ res_def.weights atol = 1.0e-12
+            @test diag(res_mmap.T_kr) ≈ diag(res_def.T_kr) atol = 1.0e-12
+
+            # TDVP timestep & tdvp_correlator with StridedBasisSpec and MmapBasisSpec
+            dt = 0.05
+            times = [0.0, 0.05, 0.1]
+            tdvp_def = TDVP()
+            qp_t_def, _ = MPSKit.timestep(qp, H, 0.0, dt, tdvp_def; gs_envs = envs)
+            C_def = tdvp_correlator(H, qp, times; alg = tdvp_def, envs = envs)
+
+            for bspec in (strided_spec, mmap_spec)
+                tdvp_b = TDVP(; integrator = KrylovKit.Lanczos(; basis = bspec))
+                qp_t_b, _ = MPSKit.timestep(qp, H, 0.0, dt, tdvp_b; gs_envs = envs)
+                @test norm(qp_t_b - qp_t_def) < 1.0e-11
+                C_b = tdvp_correlator(H, qp, times; alg = tdvp_b, envs = envs)
+                @test C_b ≈ C_def atol = 1.0e-11
+            end
+
+            # Opt-in storage-driven basis on DiskStorage environments
+            envs_disk = MPSKit.environments(
+                gs, H, gs; storage = MPSKit.DiskStorage(; dir = tmpdir, threshold = 0)
             )
-            a_custom = KrylovKit.Arnoldi(;
-                tol = integ_a.tol, krylovdim = integ_a.krylovdim, maxiter = integ_a.maxiter,
-                orth = integ_a.orth, eager = integ_a.eager, verbosity = integ_a.verbosity,
-                basis = custom_basis,
-            )
-            l_custom32 = MPSKitTaSK._effective_integrator(l_custom, qp32)
-            a_custom32 = MPSKitTaSK._effective_integrator(a_custom, qp32)
-            @test l_custom32.basis === custom_basis
-            @test a_custom32.basis === custom_basis
-            @test l_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
-            @test a_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
-            @test MPSKitTaSK._retol(l_custom, 1.0e-4).basis === custom_basis
-            @test MPSKitTaSK._retol(a_custom, 1.0e-4).basis === custom_basis
+            old_kbs = MPSKit.Defaults.krylov_basis_storage()
+            try
+                MPSKit.Defaults.set_krylov_basis_storage!(true)
+                res_kbs = task_lanczos(H, qp, alg_def, envs_disk, envs_disk; b0, expval = ev)
+                @test res_kbs.energies ≈ res_def.energies atol = 1.0e-12
+                @test res_kbs.weights ≈ res_def.weights atol = 1.0e-12
+                qp_t_kbs, _ = MPSKit.timestep(qp, H, 0.0, dt, tdvp_def; gs_envs = envs_disk)
+                @test norm(qp_t_kbs - qp_t_def) < 1.0e-11
+            finally
+                MPSKit.Defaults.set_krylov_basis_storage!(old_kbs)
+            end
         end
     end
 end

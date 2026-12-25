@@ -18,8 +18,13 @@ Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 [extensions]
 MPSKitTaSKPlotsExt = "Plots"
 
+[sources]
+KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "af599f7519fd0fbd18c3883026452955467a8093"}
+MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "717fc7ca7846d7cf815a1e2a229bd758af90875d"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "944fb37e0c404e49b41b5343f2547d6dc4a9f440"}
+
 [compat]
-KrylovKit = "0.10"
+KrylovKit = "0.10.7"
 LinearAlgebra = "1"
 MPSKit = ">= 0.14"
 Plots = "1"

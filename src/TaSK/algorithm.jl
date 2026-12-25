@@ -1,14 +1,19 @@
 """
-    TaSK(; krylovdim = 30, tol = MPSKit.Defaults.tol, verbosity = MPSKit.Defaults.verbosity, orth = KrylovKit.ModifiedGramSchmidt2(), kwargs...)
+    TaSK(; krylovdim = 30, tol = MPSKit.Defaults.tol, verbosity = MPSKit.Defaults.verbosity, orth = KrylovKit.ModifiedGramSchmidt2(), basis = KrylovKit.KrylovDefaults.basis, kwargs...)
 
 Tangent-space Krylov (TaSK) algorithm: a Lanczos recursion of the excitation Hamiltonian
 within the quasiparticle tangent space of a ground state (arXiv:2510.07279).
+
+`basis` selects the [`KrylovKit.AbstractBasisSpec`](@ref) passed to `KrylovKit.LanczosIterator`
+(default: `KrylovKit.OrthonormalBasisSpec()`). When `basis` is left at the default and
+`MPSKit.Defaults.krylov_basis_storage()` is opted in, the storage of `H_eff` (`DiskStorage` →
+`MmapBasisSpec`, `HostEnvStorage` → `HostStagedBasisSpec`) is mapped automatically.
 
 `verbosity` follows the MPSKit levels (`0`: none, `1`: warnings, `2`: start/finish,
 `3`: every Lanczos step), reporting the lowest Ritz value (`obj`, the lowest excitation energy resolved so far)
 and its residual norm (`err`).
 """
-@kwdef struct TaSK{O, E, B, F} <: MPSKit.Algorithm
+@kwdef struct TaSK{O, E, B, F, BS <: KrylovKit.AbstractBasisSpec} <: MPSKit.Algorithm
     krylovdim::Int = 30
     tol::Float64 = MPSKit.Defaults.tol
     verbosity::Int = MPSKit.Defaults.verbosity
@@ -16,6 +21,17 @@ and its residual norm (`err`).
     alg_environments::E = MPSKit.Defaults.alg_environments(; dynamic_tols = false)
     backend::B = MPSKit.Defaults.backend()
     finalize::F = MPSKit.Defaults._finalize
+    basis::BS = KrylovKit.KrylovDefaults.basis
+end
+
+function TaSK(
+        krylovdim::Int, tol::Float64, verbosity::Int, orth::O,
+        alg_environments::E, backend::B, finalize::F
+    ) where {O, E, B, F}
+    return TaSK(
+        krylovdim, tol, verbosity, orth, alg_environments, backend, finalize,
+        KrylovKit.KrylovDefaults.basis,
+    )
 end
 
 """
@@ -176,7 +192,10 @@ function task_lanczos(
         end
     end
 
-    iter = KrylovKit.LanczosIterator(op, phi_norm, alg.orth)
+    basis_eff = _effective_task_basis(alg.basis, H_eff.storage, phi_norm, H)
+    iter = KrylovKit.LanczosIterator(
+        op, phi_norm, alg.orth; basis = basis_eff, maxdim = alg.krylovdim
+    )
     log = IterLog("TaSK")
     fact = try
         with_verbosity(; alg.verbosity) do

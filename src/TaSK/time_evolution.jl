@@ -105,9 +105,13 @@ function MPSKit.timestep(
     E = MPSKit.effective_excitation_renormalization_energy(H, phi_c, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
     backend_eff = _effective_backend(alg.backend, phi_c)
-    integ_eff = _effective_integrator(alg.integrator, phi_c)
+    integ_eff = _effective_integrator(alg.integrator, phi_c; storage = H_eff.storage, H = H)
     op = _ExcitationOp(H_eff, alg_environments, backend_eff)
-    phi_next, _ = KrylovKit.exponentiate(op, -im * _match_dt(dt, phi_c), phi_c, integ_eff)
+    phi_next, _ = try
+        KrylovKit.exponentiate(op, -im * _match_dt(dt, phi_c), phi_c, integ_eff)
+    finally
+        _release_excitation_op!(H_eff)
+    end
     return phi_next, lenvs
 end
 
@@ -138,18 +142,22 @@ function tdvp_correlator(
     E = MPSKit.effective_excitation_renormalization_energy(H, qp_c, lenvs, renvs)
     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
     backend_eff = _effective_backend(alg.backend, qp_c)
-    integ_eff = _effective_integrator(alg.integrator, qp_c)
+    integ_eff = _effective_integrator(alg.integrator, qp_c; storage = H_eff.storage, H = H)
     f = _ExcitationOp(H_eff, alg_environments, backend_eff)
 
     C = Vector{complex(scalartype(qp_c))}(undef, length(times))
     ϕ = copy(qp_c)
     t_prev = zero(eltype(times))
-    for (i, t) in enumerate(times)
-        if t != t_prev
-            ϕ, = KrylovKit.exponentiate(f, -im * _match_dt(t - t_prev, qp_c), ϕ, integ_eff)
+    try
+        for (i, t) in enumerate(times)
+            if t != t_prev
+                ϕ, = KrylovKit.exponentiate(f, -im * _match_dt(t - t_prev, qp_c), ϕ, integ_eff)
+            end
+            C[i] = dot(qp_c, ϕ)
+            t_prev = t
         end
-        C[i] = dot(qp_c, ϕ)
-        t_prev = t
+    finally
+        _release_excitation_op!(H_eff)
     end
     return C
 end

@@ -1,6 +1,5 @@
-# Compatibility and device-adaptation helpers for GPU execution and optional
-# optimizations from forked MPSKit.jl, while remaining 100% compatible with
-# public upstream MPSKit.jl (0.14+).
+# Compatibility and device-adaptation helpers for GPU execution and forked
+# MPSKit.jl / KrylovKit.jl integration.
 
 # Extract a representative `AbstractTensorMap` without mutating MPS gauge state.
 _ref_tensor(x::AbstractTensorMap) = x
@@ -476,40 +475,60 @@ _match_storage_vec(Ws::AbstractVector, ref::AbstractTensorMap) = map(W -> _match
 @inline _match_dt(dt::Number, ref) = convert(real(scalartype(ref)), dt)
 
 function _retol(a::KrylovKit.Lanczos, tol)
-    return hasproperty(a, :basis) ?
-        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis) :
-        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
+    return KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis)
 end
 function _retol(a::KrylovKit.Arnoldi, tol)
-    return hasproperty(a, :basis) ?
-        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis) :
-        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity)
+    return KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, tol, a.eager, a.verbosity, a.basis)
 end
 
 function _reset_default_basis(a::KrylovKit.Lanczos)
-    return hasproperty(a, :basis) ?
-        KrylovKit.Lanczos(a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis) : a
+    return KrylovKit.Lanczos(
+        a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis
+    )
 end
 function _reset_default_basis(a::KrylovKit.Arnoldi)
-    return hasproperty(a, :basis) ?
-        KrylovKit.Arnoldi(a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis) : a
+    return KrylovKit.Arnoldi(
+        a.orth, a.krylovdim, a.maxiter, a.tol, a.eager, a.verbosity, KrylovKit.KrylovDefaults.basis
+    )
+end
+
+# Resolve a Krylov basis spec for a TaSK Lanczos solve: explicit non-default `basis` wins;
+# otherwise, when `MPSKit.Defaults.krylov_basis_storage()` is opted in, map the environment
+# storage (`DiskStorage` -> `MmapBasisSpec`, `HostEnvStorage` -> `HostStagedBasisSpec`) via
+# `MPSKit._storage_basis_spec`, staying on `OrthonormalBasisSpec()` by default.
+function _effective_task_basis(basis::KrylovKit.AbstractBasisSpec, storage, phi, H)
+    basis isa KrylovKit.OrthonormalBasisSpec || return basis
+    storage isa MPSKit.EnvironmentStorage || return basis
+    MPSKit.Defaults.krylov_basis_storage() || return basis
+    return MPSKit._storage_basis_spec(storage, phi, H, phi)
 end
 
 # Clamp untouched default Krylov integrators for lower-precision states (e.g. Float32/ComplexF32)
-# to `eps(T)^(3/4)`, matching forked `MPSKit._precision_integrator`.
-function _effective_integrator(integrator, ref)
+# to `eps(T)^(3/4)` via `MPSKit._precision_integrator`, and optionally attach a storage-driven
+# basis via `MPSKit.resolve_environment_solver` when `storage` is provided and
+# `MPSKit.Defaults.krylov_basis_storage()` is enabled.
+function _effective_integrator(integrator, ref; storage = nothing, H = nothing)
     t = _ref_tensor(ref)
-    if !isnothing(t) && isdefined(MPSKit, :_precision_integrator)
-        res = MPSKit._precision_integrator(integrator, t)
-        if res !== integrator || !(integrator isa Union{KrylovKit.Lanczos, KrylovKit.Arnoldi}) || !hasproperty(integrator, :basis)
-            return res
+    alg = if !isnothing(t)
+        MPSKit._precision_integrator(integrator, t)
+    elseif integrator isa Union{KrylovKit.Lanczos, KrylovKit.Arnoldi}
+        T = real(scalartype(ref))
+        if T === Float64
+            integrator
+        else
+            tol_floor = Float64(eps(T)^(3 / 4))
+            is_default = (
+                _reset_default_basis(integrator) ==
+                    MPSKit.Defaults.alg_expsolve(; ishermitian = integrator isa KrylovKit.Lanczos)
+            )
+            (is_default && integrator.tol < tol_floor) ?
+                _retol(integrator, oftype(integrator.tol, tol_floor)) : integrator
         end
-        # Fall through when an older `MPSKit._precision_integrator` did not reset `basis` before `==`.
+    else
+        integrator
     end
-    integrator isa Union{KrylovKit.Lanczos, KrylovKit.Arnoldi} || return integrator
-    T = real(scalartype(something(t, ref)))
-    T === Float64 && return integrator
-    tol_floor = Float64(eps(T)^(3 / 4))
-    is_default = (_reset_default_basis(integrator) == MPSKit.Defaults.alg_expsolve(; ishermitian = integrator isa KrylovKit.Lanczos))
-    return (is_default && integrator.tol < tol_floor) ? _retol(integrator, oftype(integrator.tol, tol_floor)) : integrator
+    if !isnothing(storage) && storage isa MPSKit.EnvironmentStorage
+        alg = MPSKit.resolve_environment_solver(alg, ref, H, ref; storage = storage)
+    end
+    return alg
 end

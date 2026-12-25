@@ -208,4 +208,22 @@ CUDA.allowscalar(false)
             @test norm(res_trunc.phi0 - qp_norm_ref) < 1.0f-5
         end
     end
+
+    @testset "GPU HostStagedBasisSpec through TaSK & TDVP" begin
+        hs_spec = MPSKit.HostStagedBasisSpec(; threshold = 0)
+        alg_hs = TaSK(; krylovdim = 20, tol = 1.0e-5, verbosity = 0, basis = hs_spec)
+        alg_def = TaSK(; krylovdim = 20, tol = 1.0e-5, verbosity = 0)
+        res_def = task_lanczos(H_gpu, qp_gpu, alg_def, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false)
+        res_hs = task_lanczos(H_gpu, qp_gpu, alg_hs, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false)
+        @test res_hs.energies ≈ res_def.energies atol = 1.0f-4
+        @test res_hs.weights ≈ res_def.weights atol = 1.0f-4
+        @test diag(res_hs.T_kr) ≈ diag(res_def.T_kr) atol = 1.0f-4
+        @test diag(res_hs.T_kr, 1) ≈ diag(res_def.T_kr, 1) atol = 1.0f-4
+
+        tdvp_def = TDVP()
+        tdvp_hs = TDVP(; integrator = KrylovKit.Lanczos(; basis = hs_spec))
+        qp_t_def, _ = MPSKit.timestep(qp_gpu, H_gpu, 0.0f0, 0.05f0, tdvp_def; gs_envs = envs_gpu)
+        qp_t_hs, _ = MPSKit.timestep(qp_gpu, H_gpu, 0.0f0, 0.05f0, tdvp_hs; gs_envs = envs_gpu)
+        @test norm(qp_t_hs - qp_t_def) < 1.0f-4
+    end
 end
