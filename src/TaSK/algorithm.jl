@@ -9,7 +9,7 @@ within the quasiparticle tangent space of a ground state (arXiv:2510.07279).
 `MPSKit.Defaults.krylov_basis_storage()` is opted in, the storage of `H_eff` (`DiskStorage` →
 `MmapBasisSpec`, `HostEnvStorage` → `HostStagedBasisSpec`) is mapped automatically.
 Non-default `QP` basis allocation (`StridedBasisSpec`, `MmapBasisSpec`, `HostStagedBasisSpec`)
-requires the AFeuerpfeil `MPSKit` fork at or after the `QP` flat-storage commit.
+requires the AFeuerpfeil `MPSKit` fork at or after `b01e3e4`.
 
 `verbosity` follows the MPSKit levels (`0`: none, `1`: warnings, `2`: start/finish,
 `3`: every Lanczos step), reporting the lowest Ritz value (`obj`, the lowest excitation energy resolved so far)
