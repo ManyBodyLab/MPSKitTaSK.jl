@@ -261,10 +261,10 @@ CUDA.allowscalar(false)
         @test all(x -> x.data.data.rc === rc, nonempty)
         @test rc.count[] == length(nonempty)
         CUDA.synchronize()
-        used_before = Int(CUDA.pool_used())
+        used_before = Int(CUDA.used_memory())
         MPSKitTaSK._free_qp_xs!(qp_big)
         CUDA.synchronize()
-        used_after = Int(CUDA.pool_used())
+        used_after = Int(CUDA.used_memory())
         @test all(x -> x.data.data.freed, nonempty)
         @test rc.count[] == 0
         @test used_before - used_after >= total_bytes
