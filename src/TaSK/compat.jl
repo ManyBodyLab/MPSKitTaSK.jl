@@ -1,5 +1,5 @@
-# Compatibility and device-adaptation helpers for GPU execution and forked
-# MPSKit.jl / KrylovKit.jl integration.
+# Device-adaptation and Krylov/MPSKit integration helpers (requires the AFeuerpfeil
+# MPSKit / KrylovKit / TensorKit forks pinned in `[sources]`).
 
 # Extract a representative `AbstractTensorMap` without mutating MPS gauge state.
 _ref_tensor(x::AbstractTensorMap) = x
@@ -32,13 +32,10 @@ function _ref_tensor(x::MPSKit.AbstractMPS)
 end
 _ref_tensor(::Any) = nothing
 
-# Upgrade default tensor contraction backend to cached cuTENSOR on GPU when supported by MPSKit.
+# Upgrade default tensor contraction backend to cached cuTENSOR on GPU via forked MPSKit.
 @inline function _effective_backend(backend, ref)
     t = _ref_tensor(ref)
-    if !isnothing(t) && isdefined(MPSKit, :_with_cached_cutensor)
-        return MPSKit._with_cached_cutensor(backend, t)
-    end
-    return backend
+    return isnothing(t) ? backend : MPSKit._with_cached_cutensor(backend, t)
 end
 
 # Concrete callable wrapper replacing anonymous closures over `EffectiveExcitationHamiltonian`.
@@ -49,13 +46,8 @@ struct _ExcitationOp{H, E, B}
 end
 @inline (op::_ExcitationOp)(x) = op.H_eff(x, op.alg_environments; backend = op.backend)
 
-# Float64-accumulated squared norm using MPSKit's single-launch GPU kernel when available.
-@inline function _tensor_norm2_f64(t)
-    if isdefined(MPSKit, :_tensor_norm2_f64)
-        return MPSKit._tensor_norm2_f64(t)
-    end
-    return Float64(LinearAlgebra.norm(t))^2
-end
+# Float64-accumulated squared norm using MPSKit's single-launch GPU kernel.
+@inline _tensor_norm2_f64(t) = MPSKit._tensor_norm2_f64(t)
 
 function _qp_norm(qp::MPSKit.QP)
     acc = 0.0
@@ -157,44 +149,31 @@ function _stage_host_to_qp!(q_dev::MPSKit.QP, bufs::Vector{Vector{T}}) where {T}
 end
 
 # Deterministic device-memory release for dead GPU tensors and `QP` variational buffers (`Xs` only —
-# never touches shared `left_gs`, `right_gs`, or `VLs`/`VRs`). Uses forked `MPSKit._free_temp_gpu_tensor!`
-# when available so GPU buffers return to CUDA's memory pool immediately without waiting on Julia GC;
-# safe no-op on CPU and on upstream MPSKit without the hook.
+# never touches shared `left_gs`, `right_gs`, or `VLs`/`VRs`). Delegates to forked
+# `MPSKit._free_temp_gpu_tensor!` (no-op on CPU).
 @inline function _free_gpu_tensor!(t)
-    isdefined(MPSKit, :_free_temp_gpu_tensor!) && MPSKit._free_temp_gpu_tensor!(t)
+    MPSKit._free_temp_gpu_tensor!(t)
     return nothing
 end
 
 function _free_qp_xs!(qp::MPSKit.QP)
-    if isdefined(MPSKit, :_free_temp_gpu_tensor!)
-        @inbounds for x in qp.Xs
-            MPSKit._free_temp_gpu_tensor!(x)
-        end
+    @inbounds for x in qp.Xs
+        MPSKit._free_temp_gpu_tensor!(x)
     end
     return nothing
 end
 
-# Release `EffectiveExcitationHamiltonian` scratch buffers/caches when supported by MPSKit.
+# Release `EffectiveExcitationHamiltonian` scratch buffers/caches.
 @inline function _release_excitation_op!(H_eff)
-    isdefined(MPSKit, :release!) && MPSKit.release!(H_eff)
+    MPSKit.release!(H_eff)
     return nothing
-end
-
-# Detect optional `storage` keyword support on `EffectiveExcitationHamiltonian` (present on
-# forked MPSKit with disk-backed environments, absent on upstream public MPSKit v0.14.2).
-@inline function _supports_excitation_storage()
-    return hasfield(Base.unwrap_unionall(MPSKit.EffectiveExcitationHamiltonian), :storage) ||
-        any(m -> :storage in Base.kwarg_decl(m), methods(MPSKit.EffectiveExcitationHamiltonian))
 end
 
 @inline function _build_effective_excitation_hamiltonian(
         H, lenvs, renvs, E, qp_storage = nothing
     )
     if !isnothing(qp_storage)
-        if _supports_excitation_storage()
-            return MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage = qp_storage)
-        end
-        @warn "MPSKit.EffectiveExcitationHamiltonian does not support `storage`; ignoring `qp_storage`." maxlog = 1
+        return MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage = qp_storage)
     end
     return MPSKit.EffectiveExcitationHamiltonian(H, lenvs, renvs, E)
 end
@@ -527,7 +506,7 @@ function _effective_integrator(integrator, ref; storage = nothing, H = nothing)
     else
         integrator
     end
-    if !isnothing(storage) && storage isa MPSKit.EnvironmentStorage
+    if storage isa MPSKit.EnvironmentStorage
         alg = MPSKit.resolve_environment_solver(alg, ref, H, ref; storage = storage)
     end
     return alg

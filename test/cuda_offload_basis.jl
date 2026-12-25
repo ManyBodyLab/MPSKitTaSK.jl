@@ -211,8 +211,26 @@ CUDA.allowscalar(false)
 
     @testset "GPU HostStagedBasisSpec through TaSK & TDVP" begin
         hs_spec = MPSKit.HostStagedBasisSpec(; threshold = 0)
+        b_hs = KrylovKit.allocate_basis(hs_spec, qp_gpu, 20)
+        @test !(b_hs isa KrylovKit.OrthonormalBasis)
+        @test occursin("HostStagedBasis", string(nameof(typeof(b_hs))))
+
         alg_hs = TaSK(; krylovdim = 20, tol = 1.0e-5, verbosity = 0, basis = hs_spec)
         alg_def = TaSK(; krylovdim = 20, tol = 1.0e-5, verbosity = 0)
+        let E_ref = MPSKit.effective_excitation_renormalization_energy(H_gpu, qp_gpu, envs_gpu, envs_gpu),
+                H_eff = MPSKit.EffectiveExcitationHamiltonian(H_gpu, envs_gpu, envs_gpu, E_ref),
+                backend_eff = MPSKitTaSK._effective_backend(alg_hs.backend, qp_gpu),
+                op = MPSKitTaSK._ExcitationOp(H_eff, alg_hs.alg_environments, backend_eff)
+            try
+                iter_hs = KrylovKit.LanczosIterator(op, copy(qp_gpu), alg_hs.orth; basis = hs_spec, maxdim = 20)
+                fact_hs = KrylovKit.initialize(iter_hs)
+                @test !(fact_hs.V isa KrylovKit.OrthonormalBasis)
+                @test occursin("HostStagedBasis", string(nameof(typeof(fact_hs.V))))
+            finally
+                MPSKit.release!(H_eff)
+            end
+        end
+
         res_def = task_lanczos(H_gpu, qp_gpu, alg_def, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false)
         res_hs = task_lanczos(H_gpu, qp_gpu, alg_hs, envs_gpu, envs_gpu; b0, expval = ev, store_basis = false)
         @test res_hs.energies ≈ res_def.energies atol = 1.0f-4

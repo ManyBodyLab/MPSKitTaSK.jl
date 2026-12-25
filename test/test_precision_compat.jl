@@ -151,8 +151,21 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
         @test alg_def.basis === KrylovKit.OrthonormalBasisSpec()
         res_def = task_lanczos(H, qp, alg_def, envs, envs; b0, expval = ev, store_basis = true)
 
-        # StridedBasisSpec through task_lanczos and task_spectrum
+        # StridedBasisSpec through task_lanczos and task_spectrum (non-vacuous: must allocate StridedBasis on QP)
         strided_spec = KrylovKit.StridedBasisSpec()
+        @test KrylovKit.flatstorage(qp) !== nothing
+        @test KrylovKit.allocate_basis(strided_spec, qp, 20) isa KrylovKit.StridedBasis
+        let E_ref = MPSKit.effective_excitation_renormalization_energy(H, qp, envs, envs),
+                H_eff = MPSKit.EffectiveExcitationHamiltonian(H, envs, envs, E_ref),
+                op = MPSKitTaSK._ExcitationOp(H_eff, alg_def.alg_environments, alg_def.backend)
+            try
+                iter_s = KrylovKit.LanczosIterator(op, copy(qp), alg_def.orth; basis = strided_spec, maxdim = 20)
+                fact_s = KrylovKit.initialize(iter_s)
+                @test fact_s.V isa KrylovKit.StridedBasis
+            finally
+                MPSKit.release!(H_eff)
+            end
+        end
         alg_strided = TaSK(; krylovdim = 20, verbosity = 0, basis = strided_spec)
         @test alg_strided.basis === strided_spec
         res_strided = task_lanczos(H, qp, alg_strided, envs, envs; b0, expval = ev, store_basis = true)
@@ -168,7 +181,25 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
 
         # MmapBasisSpec through task_lanczos, TDVP timestep, tdvp_correlator, and opt-in storage
         mktempdir() do tmpdir
-            mmap_spec = MPSKit.MmapBasisSpec(; dir = tmpdir, threshold = 0)
+            mmap_dir = mkpath(joinpath(tmpdir, "mmap_basis"))
+            mmap_spec = MPSKit.MmapBasisSpec(; dir = mmap_dir, threshold = 0)
+            b_mmap = KrylovKit.allocate_basis(mmap_spec, qp, 20)
+            @test b_mmap isa MPSKit.MmapBasis
+            @test !isempty(readdir(mmap_dir))
+
+            let E_ref = MPSKit.effective_excitation_renormalization_energy(H, qp, envs, envs),
+                    H_eff = MPSKit.EffectiveExcitationHamiltonian(H, envs, envs, E_ref),
+                    op = MPSKitTaSK._ExcitationOp(H_eff, alg_def.alg_environments, alg_def.backend)
+                try
+                    iter_m = KrylovKit.LanczosIterator(op, copy(qp), alg_def.orth; basis = mmap_spec, maxdim = 20)
+                    fact_m = KrylovKit.initialize(iter_m)
+                    @test fact_m.V isa MPSKit.MmapBasis
+                    @test !isempty(readdir(mmap_dir))
+                finally
+                    MPSKit.release!(H_eff)
+                end
+            end
+
             alg_mmap = TaSK(; krylovdim = 20, verbosity = 0, basis = mmap_spec)
             res_mmap = task_lanczos(H, qp, alg_mmap, envs, envs; b0, expval = ev, store_basis = true)
             @test res_mmap.energies ≈ res_def.energies atol = 1.0e-12
@@ -191,12 +222,15 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
             end
 
             # Opt-in storage-driven basis on DiskStorage environments
-            envs_disk = MPSKit.environments(
-                gs, H, gs; storage = MPSKit.DiskStorage(; dir = tmpdir, threshold = 0)
-            )
+            disk_dir = mkpath(joinpath(tmpdir, "disk_envs"))
+            disk_st = MPSKit.DiskStorage(; dir = disk_dir, threshold = 0)
+            envs_disk = MPSKit.environments(gs, H, gs; storage = disk_st)
             old_kbs = MPSKit.Defaults.krylov_basis_storage()
             try
                 MPSKit.Defaults.set_krylov_basis_storage!(true)
+                eff_spec = MPSKitTaSK._effective_task_basis(alg_def.basis, envs_disk.storage, qp, H)
+                @test eff_spec isa MPSKit.MmapBasisSpec
+                @test KrylovKit.allocate_basis(eff_spec, qp, 20) isa MPSKit.MmapBasis
                 res_kbs = task_lanczos(H, qp, alg_def, envs_disk, envs_disk; b0, expval = ev)
                 @test res_kbs.energies ≈ res_def.energies atol = 1.0e-12
                 @test res_kbs.weights ≈ res_def.weights atol = 1.0e-12

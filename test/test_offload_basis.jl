@@ -65,13 +65,11 @@ end
 
 TensorKit.similarstoragetype(::Type{<:_MockDeviceVector}, ::Type{S}) where {S <: Number} = _MockDeviceVector{S}
 
-if isdefined(MPSKit, :_tensor_norm2_f64)
-    function MPSKit._tensor_norm2_f64(
-            t::TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}
-        ) where {T <: Number, S <: TensorKit.ElementarySpace, N₁, N₂}
-        _MOCK_NORM_CALLS[] += 1
-        return MPSKit._tensor_norm2_f64(TensorMap{T}(t.data.data, space(t)))
-    end
+function MPSKit._tensor_norm2_f64(
+        t::TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}
+    ) where {T <: Number, S <: TensorKit.ElementarySpace, N₁, N₂}
+    _MOCK_NORM_CALLS[] += 1
+    return MPSKit._tensor_norm2_f64(TensorMap{T}(t.data.data, space(t)))
 end
 function LinearAlgebra.norm(
         t::TensorMap{T, S, N₁, N₂, _MockDeviceVector{T}}, p::Real = 2
@@ -1359,17 +1357,9 @@ end
             res_shift = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, gs_energy = E_shifted)
             @test !(res_shift.energies ≈ res_ref.energies)
 
-            if MPSKitTaSK._supports_excitation_storage()
-                st = MPSKit.environment_storage((envs_su2, envs_su2))
-                res_st = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, qp_storage = st)
-                _assert_bit_exact(res_st, res_ref)
-            else
-                res_st = @test_logs (:warn, r"does not support `storage`") task_lanczos(
-                    H_su2, qp_su2, alg_gs, envs_su2, envs_su2;
-                    b0 = b0_su2, expval = ev_su2, qp_storage = :ignored,
-                )
-                _assert_bit_exact(res_st, res_ref)
-            end
+            st = MPSKit.environment_storage((envs_su2, envs_su2))
+            res_st = task_lanczos(H_su2, qp_su2, alg_gs, envs_su2, envs_su2; b0 = b0_su2, expval = ev_su2, qp_storage = st)
+            _assert_bit_exact(res_st, res_ref)
         end
     end
 end

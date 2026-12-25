@@ -8,6 +8,8 @@ within the quasiparticle tangent space of a ground state (arXiv:2510.07279).
 (default: `KrylovKit.OrthonormalBasisSpec()`). When `basis` is left at the default and
 `MPSKit.Defaults.krylov_basis_storage()` is opted in, the storage of `H_eff` (`DiskStorage` →
 `MmapBasisSpec`, `HostEnvStorage` → `HostStagedBasisSpec`) is mapped automatically.
+Non-default `QP` basis allocation (`StridedBasisSpec`, `MmapBasisSpec`, `HostStagedBasisSpec`)
+requires the AFeuerpfeil `MPSKit` fork at or after the `QP` flat-storage commit.
 
 `verbosity` follows the MPSKit levels (`0`: none, `1`: warnings, `2`: start/finish,
 `3`: every Lanczos step), reporting the lowest Ritz value (`obj`, the lowest excitation energy resolved so far)
@@ -101,8 +103,7 @@ delegates directly to the standard `KrylovKit.LanczosIterator` path without extr
 - `gs_energy = nothing`: optional precomputed excitation renormalization energy (matching
   `MPSKit.effective_excitation_renormalization_energy`). When provided, skips recomputing `E`.
 - `qp_storage = nothing`: optional environment storage backend forwarded to
-  `MPSKit.EffectiveExcitationHamiltonian(...; storage = qp_storage)` when supported by the
-  installed `MPSKit` version (ignored with a warning on upstream `MPSKit` v0.14).
+  `MPSKit.EffectiveExcitationHamiltonian(...; storage = qp_storage)`.
 
 ## Orthogonalizer staging note (3-QP peak VRAM cap)
 On the offloaded path, `ModifiedGramSchmidt2()` (default) requires 1 staging pass over
