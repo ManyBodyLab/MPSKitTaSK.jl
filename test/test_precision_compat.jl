@@ -183,9 +183,12 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
         mktempdir() do tmpdir
             mmap_dir = mkpath(joinpath(tmpdir, "mmap_basis"))
             mmap_spec = MPSKit.MmapBasisSpec(; dir = mmap_dir, threshold = 0)
+            live_before = MPSKit.LIVE_MAPPINGS[]
             b_mmap = KrylovKit.allocate_basis(mmap_spec, qp, 20)
             @test b_mmap isa MPSKit.MmapBasis
-            @test !isempty(readdir(mmap_dir))
+            @test b_mmap.storage isa MPSKit.MmapStorage && b_mmap.storage.handle !== nothing
+            @test b_mmap.storage.dir == mmap_dir
+            @test MPSKit.LIVE_MAPPINGS[] > live_before
 
             let E_ref = MPSKit.effective_excitation_renormalization_energy(H, qp, envs, envs),
                     H_eff = MPSKit.EffectiveExcitationHamiltonian(H, envs, envs, E_ref),
@@ -194,7 +197,8 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
                     iter_m = KrylovKit.LanczosIterator(op, copy(qp), alg_def.orth; basis = mmap_spec, maxdim = 20)
                     fact_m = KrylovKit.initialize(iter_m)
                     @test fact_m.V isa MPSKit.MmapBasis
-                    @test !isempty(readdir(mmap_dir))
+                    @test fact_m.V.storage isa MPSKit.MmapStorage && fact_m.V.storage.handle !== nothing
+                    @test fact_m.V.storage.dir == mmap_dir
                 finally
                     MPSKit.release!(H_eff)
                 end
