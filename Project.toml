@@ -19,9 +19,9 @@ Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 MPSKitTaSKPlotsExt = "Plots"
 
 [sources]
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "e5a9a017fa8b04ba17c7a47646010ece8319e58a"}
-MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "bb4c8523162dc27c227338f28c900ff6bd0704d8"}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "d4f6bd24c39ad51e7184bba9b5559bb8b94536e6"}
+KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "7206d928938ae68c59992b04a1a7d3328b64a260"}
+MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "492e2673fcb25008bc88e8c9ec9461f1113a2e7d"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "f6ac63fc3170b3c5dda2db3092a936cdb83d951a"}
 
 [compat]
 KrylovKit = "0.10.7"
