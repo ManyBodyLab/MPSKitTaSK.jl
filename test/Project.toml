@@ -15,7 +15,7 @@ VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 
 [sources]
 KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "9b97dcef3529525ae20ca468885740c92ce0bcf9"}
-MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "3610688782223334b86fbef51c3a0ba2ef2e6746"}
+MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "2aa947228d047362c2f31a1673de195133845e89"}
 MPSKitTaSK = {path = ".."}
 TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "896eebab48ad14acd0b268580ab3a903128e1748"}
 
