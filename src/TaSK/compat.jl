@@ -487,8 +487,8 @@ function _effective_task_basis(basis::KrylovKit.AbstractBasisSpec, storage, phi,
 end
 
 # Clamp untouched default Krylov integrators for lower-precision states (e.g. Float32/ComplexF32)
-# to `eps(T)^(3/4)` via `MPSKit._precision_integrator`, and optionally attach a storage-driven
-# basis via `MPSKit.resolve_environment_solver` when `storage` is provided and
+# to `MPSKit.Defaults.default_tol(T)` via `MPSKit._precision_integrator`, and optionally attach a
+# storage-driven basis via `MPSKit.resolve_environment_solver` when `storage` is provided and
 # `MPSKit.Defaults.krylov_basis_storage()` is enabled.
 function _effective_integrator(integrator, ref; storage = nothing, H = nothing)
     t = _ref_tensor(ref)
@@ -499,7 +499,7 @@ function _effective_integrator(integrator, ref; storage = nothing, H = nothing)
         if T === Float64
             integrator
         else
-            tol_floor = Float64(eps(T)^(3 / 4))
+            tol_floor = MPSKit.Defaults.default_tol(T)
             is_default = (
                 _reset_default_basis(integrator) ==
                     MPSKit.Defaults.alg_expsolve(; ishermitian = integrator isa KrylovKit.Lanczos)

@@ -81,8 +81,8 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
         @test integ_a32 isa KrylovKit.Arnoldi
         @test integ_l32.tol > integ_l.tol
         @test integ_a32.tol > integ_a.tol
-        @test integ_l32.tol ≈ Float64(eps(Float32)^(3 / 4))
-        @test integ_a32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test integ_l32.tol ≈ MPSKit.Defaults.default_tol(Float32)
+        @test integ_a32.tol ≈ MPSKit.Defaults.default_tol(Float32)
 
         explicit_l = KrylovKit.Lanczos(; tol = 1.0e-5)
         @test MPSKitTaSK._effective_integrator(explicit_l, qp32) == explicit_l
@@ -103,8 +103,8 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
         a_custom32 = MPSKitTaSK._effective_integrator(a_custom, qp32)
         @test l_custom32.basis === custom_basis
         @test a_custom32.basis === custom_basis
-        @test l_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
-        @test a_custom32.tol ≈ Float64(eps(Float32)^(3 / 4))
+        @test l_custom32.tol ≈ MPSKit.Defaults.default_tol(Float32)
+        @test a_custom32.tol ≈ MPSKit.Defaults.default_tol(Float32)
         @test MPSKitTaSK._retol(l_custom, 1.0e-4).basis === custom_basis
         @test MPSKitTaSK._retol(a_custom, 1.0e-4).basis === custom_basis
         @test MPSKitTaSK._reset_default_basis(l_custom).basis === KrylovKit.KrylovDefaults.basis
@@ -128,7 +128,7 @@ dimer_probe_f32(symmetry; spin) = S_exchange(ComplexF32, symmetry; spin)
                     KrylovKit.OrthonormalBasisSpec
                 integ_disk = MPSKitTaSK._effective_integrator(integ_l, qp32; storage = disk_st, H = H32)
                 @test integ_disk.basis isa MPSKit.MmapBasisSpec
-                @test integ_disk.tol ≈ Float64(eps(Float32)^(3 / 4))
+                @test integ_disk.tol ≈ MPSKit.Defaults.default_tol(Float32)
                 # Explicit custom basis is never overridden by storage
                 @test MPSKitTaSK._effective_integrator(l_custom, qp32; storage = disk_st, H = H32).basis ===
                     custom_basis
