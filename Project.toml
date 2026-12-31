@@ -15,16 +15,23 @@ VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 [weakdeps]
 Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 
+[sources.KrylovKit]
+rev = "8726438b7c723eceac8ef8b14bf5de4eab3dcc53"
+url = "https://github.com/AFeuerpfeil/KrylovKit.jl"
+
+[sources.MPSKit]
+rev = "e47ea7e94f483115c0c2413ccb83d2df55fd4e1b"
+url = "https://github.com/AFeuerpfeil/MPSKit.jl"
+
+[sources.TensorKit]
+rev = "483400354234d0163fb13e992e50d3a4a2d7d329"
+url = "https://github.com/AFeuerpfeil/TensorKit.jl"
+
 [extensions]
 MPSKitTaSKPlotsExt = "Plots"
 
-[sources]
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "8726438b7c723eceac8ef8b14bf5de4eab3dcc53"}
-MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "e47ea7e94f483115c0c2413ccb83d2df55fd4e1b"}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "483400354234d0163fb13e992e50d3a4a2d7d329"}
-
 [compat]
-KrylovKit = "0.10.7"
+KrylovKit = "0.10.7, 0.10"
 LinearAlgebra = "1"
 MPSKit = ">= 0.14"
 Plots = "1"
