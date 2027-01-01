@@ -14,10 +14,10 @@ TestExtras = "5ed8adda-3752-4e41-b88a-e8b09835ee3a"
 VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 
 [sources]
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "8726438b7c723eceac8ef8b14bf5de4eab3dcc53"}
-MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "e47ea7e94f483115c0c2413ccb83d2df55fd4e1b"}
+KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "82640b37eae570e1977ff22e0cfe6d8d9789cfc4"}
+MPSKit = {url = "https://github.com/AFeuerpfeil/MPSKit.jl", rev = "62b8dc833cda613196994475fbcea73919cd0235"}
 MPSKitTaSK = {path = ".."}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "483400354234d0163fb13e992e50d3a4a2d7d329"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "6cc3d3e2a67a75a52a79ba2e644e12df7bafd642"}
 
 [compat]
 Aqua = "0.8"
